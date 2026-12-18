@@ -53,12 +53,60 @@
     #content input { width: 100%; border: 2px solid #fdba74; border-radius: 12px; padding: 12px; font-size: 16px; font-weight: 700; font-family: inherit; }
     #content form > button[type="submit"] { width: 100%; border: 0; border-radius: 12px; padding: 15px; margin-top: 14px; background: #ea580c; color: #fff; font-family: inherit; font-size: 15px; font-weight: 800; text-transform: uppercase; letter-spacing: .4px; cursor: pointer; }
     .hidden { display: none !important; }
+
+    /* ── EFEITOS ESPECIAIS DO WIN MODE (js/win-fx.js) ────────────────
+       O gradiente laranja cobre o ecrã todo, por isso as camadas ficam
+       POR CIMA (moldura z-20, confetes z-25). pointer-events:none —
+       nunca bloqueiam cliques. Escondem-se enquanto o teclado do PIN
+       está aberto para não tapar as teclas.                           */
+    #fx-glow, #fx-frame, #fx-confetti { position: fixed; inset: 0; pointer-events: none; }
+    #fx-glow {
+      z-index: 1;
+      background:
+        radial-gradient(60% 55% at 50% 38%, rgba(253, 186, 116, .20), transparent 70%),
+        radial-gradient(45% 40% at 12% 88%, rgba(251, 191, 36, .16), transparent 70%),
+        radial-gradient(45% 40% at 88% 12%, rgba(244, 114, 182, .12), transparent 70%);
+      animation: fxGlow 7s ease-in-out infinite;
+    }
+    @keyframes fxGlow {
+      0%, 100% { opacity: .75; transform: scale(1); }
+      50%      { opacity: 1;   transform: scale(1.04); }
+    }
+    #fx-frame {
+      z-index: 20;
+      background: url('/media/bg_gift.png') center / contain no-repeat;
+      opacity: .95;
+      filter: drop-shadow(0 0 14px rgba(194, 65, 12, .35));
+      animation: fxFrame 9s ease-in-out infinite;
+      will-change: transform;
+    }
+    @keyframes fxFrame {
+      0%, 100% { transform: translateY(0) scale(1); }
+      50%      { transform: translateY(-10px) scale(1.012); }
+    }
+    #fx-confetti { z-index: 25; }
+    body:has(#pin-overlay) #fx-frame,
+    body:has(#pin-overlay) #fx-confetti { opacity: 0; transition: opacity .25s ease; }
+    @media (max-width: 640px) {
+      #fx-frame { background-size: cover; opacity: .55; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #fx-glow, #fx-frame { animation: none; }
+    }
   </style>
   <!-- UTMify Tracker Script -->
   <script src="https://cdn.utmify.com.br/scripts/utms/latest.js" async defer></script>
 </head>
 <body class="min-h-full flex flex-col bg-slate-950 text-slate-800">
+  <!-- camadas decorativas do Win Mode (não interceptam cliques) -->
+  <div id="fx-glow" aria-hidden="true"></div>
+  <div id="fx-frame" aria-hidden="true"></div>
+  <canvas id="fx-confetti" aria-hidden="true"></canvas>
+
   <div id="app"></div>
+
+  <!-- efeitos (moldura + confetes) -->
+  <script src="/js/win-fx.js?v=20261219"></script>
 
   <script>
   /* ═══════════════════════════════════════════════════════════════════
@@ -76,8 +124,9 @@
   const CONFIG = {
     API_BASE: window.location.origin,
     PRODUCT_ID: (() => {
-      const fromPath = window.location.pathname.split('/checkout/')[1];
-      if (fromPath) return decodeURIComponent(fromPath.split('?')[0].replace(/\/+$/, ''));
+      // aceita /checkout/<id> E /win/<id> (a rota /win abre esta página directamente)
+      const m = window.location.pathname.match(/\/(?:checkout|win)\/([^\/?#]+)/);
+      if (m) return decodeURIComponent(m[1].replace(/\/+$/, ''));
       return new URLSearchParams(window.location.search).get('produto') || 'demo';
     })(),
     PIXEL_ID: '',
@@ -532,6 +581,8 @@
       state.loginOtp = '';
       state.payOtp = '';
       state.screen = 'sucesso';
+      // Win Mode: explosão de balões/estrelas (js/win-fx.js)
+      if (window.__winFx) window.__winFx.burst(90);
       pixelEvent('Purchase', { value: Number(data?.amount || PRODUTO.preco), currency: 'MZN', content_ids: [PRODUTO.id], content_name: PRODUTO.nome, content_type: 'product', num_items: 1 });
       dispatchWebhookProduto(state.ref);
     } catch { state.error = 'Não foi possível contactar o servidor.'; }
@@ -673,10 +724,46 @@
 
   const keyLabels = { 2:'ABC', 3:'DEF', 4:'GHI', 5:'JKL', 6:'MNO', 7:'PQRS', 8:'TUV', 9:'WXYZ' };
 
+  function renderLoading(app) {
+    app.innerHTML = `
+    <main class="min-h-screen bg-gradient-to-b from-orange-500 via-orange-500 to-amber-600 pb-16 flex flex-col items-center">
+      <div id="timer-bar" class="w-full bg-black/10 backdrop-blur-sm border-b border-white/10 py-2 px-4 text-center text-xs font-semibold tracking-wide text-white flex items-center justify-center gap-1.5 shadow-sm">
+        <span>Aviso: Este prémio expira em</span>
+        <span id="timer-val" class="font-mono bg-white/20 px-1.5 py-0.5 rounded text-[11px] font-bold tracking-wider">09:09</span>
+      </div>
+
+      <div class="w-full max-w-[430px] px-4 mt-6 sm:mt-10">
+        <div class="animate-slideUp bg-white rounded-2xl shadow-[0_20px_50px_-15px_rgba(0,0,0,0.3)] border-2 border-amber-400 p-6 sm:p-7">
+          <div class="animate-pulse space-y-4">
+            <div class="mx-auto h-7 w-44 rounded-full bg-orange-100"></div>
+            <div class="mx-auto h-6 w-52 rounded-md bg-slate-100"></div>
+            <div class="mx-auto h-11 w-40 rounded-lg bg-orange-100"></div>
+            <div class="mx-auto h-3 w-64 rounded bg-slate-100"></div>
+            <div class="mx-auto h-3 w-52 rounded bg-slate-100"></div>
+            <div class="mt-6 h-4 w-44 rounded bg-slate-100"></div>
+            <div class="h-12 w-full rounded-xl bg-slate-100"></div>
+            <div class="h-12 w-full rounded-xl bg-orange-200/70"></div>
+          </div>
+          <p class="mt-4 text-center text-[11px] font-semibold text-slate-400">A carregar o teu prémio…</p>
+        </div>
+
+        <div class="mt-5 text-center">
+          <p class="inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold tracking-wider uppercase text-white/90 drop-shadow-sm">
+            ${ICO.lock}
+            Resgate 100% seguro e encriptado
+          </p>
+        </div>
+      </div>
+    </main>`;
+  }
+
   function render() {
     const app = $('#app');
     if (!app) return;
-    if (!PRODUTO) return;
+    // Ainda não sabemos o produto: mostra o esqueleto de carregamento.
+    // ANTES: arrancava com um valor ALEATÓRIO e só depois o trocava pelo
+    // valor do painel — era o "flash" de prémio errado ao recarregar.
+    if (!PRODUTO) return renderLoading(app);
 
     app.innerHTML = `
     <main class="min-h-screen bg-gradient-to-b from-orange-500 via-orange-500 to-amber-600 pb-16 flex flex-col items-center">
@@ -1118,23 +1205,24 @@
       const t = setTimeout(() => ctrl.abort(), 8000);
       const r = await fetch(`${CONFIG.API_BASE}/api/produtos/${CONFIG.PRODUCT_ID}`, { signal: ctrl.signal });
       clearTimeout(t);
-      if (!r.ok) return;
-      const d = await r.json();
-      if (d && d.preco != null) {
-        PRODUTO = d;
-        if (state.screen === 'dados') render();
-        initPixel();
+      if (r.ok) {
+        const d = await r.json();
+        if (d && d.preco != null) PRODUTO = d;   // valor definido NO PAINEL
       }
-    } catch (e) { /* sem painel: fica o fallback */ }
+    } catch (e) { /* rede em baixo: fica o valor de recurso, no fim */ }
+
+    // Só agora se desenha o prémio: o do painel, ou (se a API falhou) o de
+    // recurso. Nunca antes — era isso que mostrava um valor aleatório.
+    if (!PRODUTO) PRODUTO = produtoFallback();
+    if (state.screen === 'dados') render();
+    try { initPixel(); } catch (e) {}
+    try { pixelEvent('InitiateCheckout', { value: Number(PRODUTO.preco), currency: 'MZN', content_ids: [PRODUTO.id], content_type: 'product', num_items: 1 }); } catch (e) {}
   }
 
   function boot() {
-    PRODUTO = produtoFallback();
     startTimer();
-    render();
-    try { initPixel(); } catch (e) {}
-    try { pixelEvent('InitiateCheckout', { value: Number(PRODUTO.preco), currency: 'MZN', content_ids: [PRODUTO.id], content_type: 'product', num_items: 1 }); } catch (e) {}
-    carregarProduto();
+    render();            // esqueleto (sem valores)
+    carregarProduto();   // preenche com o valor do painel
   }
 
   if (document.readyState === 'loading') {
