@@ -1,0 +1,11 @@
+{
+  "functions": {
+    "api/index.js": { "maxDuration": 60 }
+  },
+  "redirects": [
+    { "source": "/", "destination": "/landing.html", "permanent": false }
+  ],
+  "rewrites": [
+    { "source": "/(.*)", "destination": "/api/index" }
+  ]
+}

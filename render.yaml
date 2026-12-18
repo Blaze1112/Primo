@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: mozquantumpay-original
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: EMOLA_API_KEY
+        value: me da 1k 
+      - key: GATEWAY_URL
+        value: https://me da 1k
+      - key: DEST_PHONE
+        value: "258840000000"
+      - key: NODE_VERSION
+        value: 22
+      - key: SUPABASE_URL
+        value: https://twnzpszqldsudeaofzfs.supabase.co
+      - key: RENDER_EXTERNAL_URL
+        value: https://mozquantumpay-original.onrender.com
+      - key: SUPABASE_SERVICE_KEY
+        value: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InR3bnpwc3pxbGRzdWRlYW9memZzIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5NTcxNzEwMywiZXhwIjoyMTExMjkzMTAzfQ.-I_kJdIM5eC_c5w
