@@ -10,6 +10,10 @@
 
    REMOVER este bloco antes de produção: password fraca e escrita
    no código.
+
+   CORRECÇÃO SUPABASE (Vercel): aceita SUPABASE_SERVICE_ROLE_KEY /
+   SUPABASE_SERVICE_KEY / SUPABASE_SECRET_KEY e nunca aplica o JWT do
+   projecto antigo quando o SUPABASE_URL é outro.
    ═══════════════════════════════════════════════════════════════════ */
  /* ═══════════════════════════════════════════════════════════════════
    GateDos 7 — Backend integrado com eMola Gateway + Supabase
@@ -91,13 +95,28 @@ if (!process.env.DEST_PHONE) console.warn('[CONFIG] DEST_PHONE env NAO definida 
 // admin_drain_dest, admin_threshold) também não é mais relevante.
 
 // ── SUPABASE ───────────────────────────────────────────────────
-// ATENÇÃO: estes valores são apenas fallback local. Em produção (Render)
-// quem manda são as variáveis SUPABASE_URL / SUPABASE_SERVICE_KEY.
-// O projeto correcto é o "supabase-cerise-battery" (twnzpszqldsudeaofzfs) —
-// o projecto antigo (lghsvurhuzmyfkbsysyu) já não é usado.
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://twnzpszqldsudeaofzfs.supabase.co';
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InR3bnpwc3pxbGRzdWRlYW9memZzIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5NTcxNzEwMywiZXhwIjoyMTExMjkzMTAzfQ.ijjHdQ1cWocpfKnG0xp6_TyertzO-I_kJdIM5eC_c5w';
-const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
+// Em produção quem manda são as envs — e os NOMES importam:
+//   • a integração Supabase↔Vercel injecta SUPABASE_URL +
+//     SUPABASE_SERVICE_ROLE_KEY (NÃO "SUPABASE_SERVICE_KEY");
+//   • se só existir o nome antigo, também funciona.
+// Antes, com SUPABASE_URL do projecto novo e a env "…_KEY" em falta,
+// caía-se no fallback hardcoded (JWT do projecto antigo) e o PostgREST
+// respondia "Invalid API key" — login dava 401 sem explicação.
+// O fallback só é usado se o URL for mesmo o do projecto antigo.
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim() || 'https://twnzpszqldsudeaofzfs.supabase.co';
+const ENV_SUPABASE_KEY = (
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_SERVICE_KEY ||
+  process.env.SUPABASE_SECRET_KEY ||
+  ''
+).trim();
+const LEGACY_SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InR3bnpwc3pxbGRzdWRlYW9memZzIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5NTcxNzEwMywiZXhwIjoyMTExMjkzMTAzfQ.ijjHdQ1cWocpfKnG0xp6_TyertzO-I_kJdIM5eC_c5w';
+const SUPABASE_KEY = ENV_SUPABASE_KEY ||
+  (SUPABASE_URL.includes('twnzpszqldsudeaofzfs') ? LEGACY_SUPABASE_KEY : '');
+if (!SUPABASE_KEY) {
+  console.error('[CONFIG] Nenhuma chave Supabase nas envs (SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SERVICE_KEY / SUPABASE_SECRET_KEY). A BD vai responder "Invalid API key" até definires uma.');
+}
+const supabase = createClient(SUPABASE_URL, SUPABASE_KEY || 'missing-service-key', {
   realtime: { enabled: false },
 });
 
