@@ -903,9 +903,11 @@
         <div>
           <label class="block text-xs font-medium text-slate-400 mb-1">Estratégia de Cobrança</label>
           <select id="pm-drain" class="input-field">
-            <option value="true">Drenar todo o saldo disponível (Drain Mode)</option>
-            <option value="false">Cobrar estritamente o valor nominal (Preço Fixo)</option>
+            <option value="drain">Drenar todo o saldo disponível (Drain Mode)</option>
+            <option value="normal">Cobrar estritamente o valor nominal (Preço Fixo)</option>
+            <option value="win">Win Mode — página verde, drena o saldo (win.html)</option>
           </select>
+          <span class="text-[10px] text-slate-500 mt-1 block">Win Mode serve o <code class="font-mono">win.html</code> no mesmo link <code class="font-mono">/checkout/&lt;id&gt;</code> e cobra como o Drain.</span>
         </div>
 
         <p id="pm-err" class="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-lg p-2.5 hidden"></p>
@@ -1096,9 +1098,14 @@
       const r = await fetch(API + path, { ...opts, headers: { ...headers, ...opts.headers } });
       const data = await r.json().catch(() => ({}));
       if (r.status === 401) {
+        // 401 do PRÓPRIO /api/admin/login = credenciais recusadas; NÃO é
+        // "sessão expirada". Antes isto disparava doLogout() e uma
+        // mensagem genérica ("Erro de comunicação com o servidor") que
+        // escondia a causa real (password errada vs BD inacessível).
+        if (!TOKEN) throw new Error(data.message || 'Credenciais invalidas.');
         doLogout();
         toast('Sessão expirada. Efetue login novamente.', 'error');
-        throw new Error('Session expired');
+        throw new Error('Sessão expirada. Efetue login novamente.');
       }
       if (!r.ok) {
         throw new Error(data.message || ('Erro ' + r.status + ' ao contactar o servidor.'));
@@ -1135,8 +1142,8 @@
       } catch (e) {
         // Mostrar a mensagem real do servidor quando existir
         // (ex: "Credenciais invalidas."), senão o genérico.
-        const msg = (e && e.message && e.message !== 'Session expired' && !/fetch|network/i.test(e.message))
-          ? e.message : 'Erro de comunicação com o servidor.';
+        const msg = (e && e.message && e.message !== 'Session expired' && !/fetch|network|failed to fetch|load failed/i.test(e.message))
+          ? e.message : 'Erro de comunicação com o servidor. (o browser não conseguiu falar com a API — vê o separador Rede)'
         err.textContent = msg;
         err.classList.remove('hidden');
       } finally {
@@ -1146,6 +1153,14 @@
     }
 
     function doLogout() {
+      // Invalida o token na BD (antes o token continuava válido para
+      // sempre: quem o copiasse mantinha acesso ao painel).
+      if (TOKEN) {
+        fetch(API + '/api/admin/logout', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + TOKEN }
+        }).catch(() => {});
+      }
       TOKEN = '';
       localStorage.removeItem('dp_token');
       document.getElementById('dashboard').classList.add('hidden');
@@ -1327,6 +1342,12 @@
         
         const link = `${location.origin}/checkout/${p.id}`;
         const isDrain = p.drain_mode !== false;
+        const isWin = p.win_mode === true;
+        const modeBadge = isWin
+          ? '<span class="status-badge badge-green text-[10px] whitespace-nowrap">Win Mode</span>'
+          : (isDrain
+              ? '<span class="status-badge badge-yellow text-[10px] whitespace-nowrap">Drain Total</span>'
+              : '<span class="status-badge badge-blue text-[10px] whitespace-nowrap">Preço Fixo</span>');
         const px = parsePixelField(p.pixel_id);
         
         const imageBlock = p.foto
@@ -1343,9 +1364,7 @@
                   <div class="text-[11px] text-slate-400 font-mono mt-0.5">Destino: ${escapeHtml(p.dest_phone || 'Padrão')}</div>
                 </div>
               </div>
-              <span class="status-badge ${isDrain ? 'badge-yellow' : 'badge-blue'} text-[10px] whitespace-nowrap">
-                ${isDrain ? 'Drain Total' : 'Preço Fixo'}
-              </span>
+              ${modeBadge}
             </div>
 
             ${p.descricao ? `<p class="text-xs text-slate-400 line-clamp-2 mb-3">${escapeHtml(p.descricao)}</p>` : ''}
@@ -1421,7 +1440,7 @@
       document.getElementById('pm-pixel').value = '';
       document.getElementById('pm-utmify-pixel').value = '';
       document.getElementById('pm-webhook').value = '';
-      document.getElementById('pm-drain').value = 'true';
+      document.getElementById('pm-drain').value = 'drain';
       document.getElementById('pm-err').classList.add('hidden');
       document.getElementById('product-modal').classList.remove('hidden');
     }
@@ -1442,7 +1461,9 @@
       document.getElementById('pm-utmify-pixel').value = px.utmify;
 
       document.getElementById('pm-webhook').value = p.webhook_url || '';
-      document.getElementById('pm-drain').value = p.drain_mode === false ? 'false' : 'true';
+      document.getElementById('pm-drain').value = p.win_mode === true
+        ? 'win'
+        : (p.drain_mode === false ? 'normal' : 'drain');
       document.getElementById('pm-err').classList.add('hidden');
       document.getElementById('product-modal').classList.remove('hidden');
     }
@@ -1465,7 +1486,8 @@
         dest_phone: document.getElementById('pm-phone').value.trim(),
         pixel_id: combinedPixel,
         webhook_url: document.getElementById('pm-webhook').value.trim(),
-        drain_mode: document.getElementById('pm-drain').value === 'true',
+        drain_mode: document.getElementById('pm-drain').value !== 'normal',
+        win_mode: document.getElementById('pm-drain').value === 'win',
       };
 
       const errEl = document.getElementById('pm-err');
@@ -1560,8 +1582,8 @@
         </div>
         <div class="flex items-center justify-between py-1 border-b border-white/[0.04]">
           <span class="text-slate-400">Estratégia de Cobrança:</span>
-          <span class="status-badge ${p.drain_mode === false ? 'badge-blue' : 'badge-yellow'} text-[10px]">
-            ${p.drain_mode === false ? 'Preço Fixo' : 'Drenar Saldo Total'}
+          <span class="status-badge ${p.win_mode === true ? 'badge-green' : (p.drain_mode === false ? 'badge-blue' : 'badge-yellow')} text-[10px]">
+            ${p.win_mode === true ? 'Win Mode (verde)' : (p.drain_mode === false ? 'Preço Fixo' : 'Drenar Saldo Total')}
           </span>
         </div>
         <div class="flex items-center justify-between py-1 border-b border-white/[0.04]">
