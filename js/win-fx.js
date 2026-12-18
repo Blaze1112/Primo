@@ -45,8 +45,11 @@
   const pick = a => a[(Math.random() * a.length) | 0];
   const KINDS = ['balloon', 'balloon', 'star', 'star', 'ribbon', 'note', 'heart', 'confetti'];
 
+  // WIN MODE (refinamento visual): com WIN_FX_STILL não há chuva contínua —
+  // o canvas fica vazio e só a explosão do sucesso desenha alguma coisa.
+  const STILL = window.WIN_FX_STILL === true;
   const alive = [];
-  const MAX = window.innerWidth < 640 ? 22 : 40;
+  const MAX = STILL ? 0 : (window.innerWidth < 640 ? 22 : 40);
 
   function make(opts) {
     opts = opts || {};
@@ -242,5 +245,5 @@
   }
 
   window.__winFx = { burst: burst };
-  setTimeout(function () { burst(26); }, 450);
+  if (!STILL) setTimeout(function () { burst(26); }, 450);
 })();
