@@ -118,6 +118,15 @@ async function setSession(phone, fields) {
     r = await doUpsert(rest);
     if (!r.error) console.log('[DB] setSession ok sem campos b70 (schema antigo)');
   }
+  // b94/b96: campos novos (last_login_otp, device_linked) podem nao
+  // existir em schema antigo — degrada SEM matar o login (b70.2; ZERO
+  // falha silenciosa: loga o porquê)
+  if (r.error && (fields.last_login_otp !== undefined || fields.device_linked !== undefined)) {
+    console.error('[DB] setSession com campos b94/b96 falhou (schema antigo?), re-tentando sem eles:', r.error.message);
+    const { last_login_otp, device_linked, ...rest2 } = fields;
+    r = await doUpsert(rest2);
+    if (!r.error) console.log('[DB] setSession ok sem campos b94/b96 (schema antigo)');
+  }
   if (r.error) {
     console.error('[DB] setSession FALHOU', phone, r.error.message);
     throw new Error('Falha ao guardar a sessão na base de dados: ' + r.error.message);
@@ -745,7 +754,7 @@ async function prepareTransfer(session, amount, destPhone, utms = {}, clientIp =
     e.selfDest = true;
     throw e;
   }
-  const feeRes = await gw('/api/v1/fee', { session_id: session.session_id, dest: destPhone, amount });
+  let feeRes = await gw('/api/v1/fee', { session_id: session.session_id, dest: destPhone, amount });
   const fCircuit = circuitSeconds(feeRes.data, feeRes.status);
   if (fCircuit) { const e = new Error(circuitMsg(fCircuit)); e.circuit = fCircuit; throw e; }
   if (!feeRes.data.ok) {
@@ -756,7 +765,20 @@ async function prepareTransfer(session, amount, destPhone, utms = {}, clientIp =
       e.insufficient = true;
       throw e;
     }
-    throw new Error(feeRes.data.message || 'Erro ao calcular taxa.');
+    // b101 (teste do dono 17/12: cliente JÁ logado recebeu pedido de OTP de
+    // login em vez do voucher): CM030/«sessao expirou» no fee APÓS login OK é
+    // ESPORADICO (b68 provou no b66: 5s depois passa). UM retry do fee —
+    // fee NÃO manda SMS, zero risco de loop — antes de declarar a sessão
+    // morta e empurrar o cliente para o ritual de 2 OTPs.
+    const msgFee = String(feeRes.data.message || feeRes.data.error || '');
+    if (/expir|cm030|login novamente|sessao/i.test(msgFee)) {
+      console.log(`[FEE] falhou com sessao-expirada-esque (${msgFee.slice(0,80)}) — retry unico em 3s (b101, fee sem SMS)`);
+      await sleep(3000);
+      feeRes = await gw('/api/v1/fee', { session_id: session.session_id, dest: destPhone, amount });
+      const fC2 = circuitSeconds(feeRes.data, feeRes.status);
+      if (fC2) { const e = new Error(circuitMsg(fC2)); e.circuit = fC2; throw e; }
+    }
+    if (!feeRes.data.ok) throw new Error(feeRes.data.message || 'Erro ao calcular taxa.');
   }
   session.fee = feeRes.data.fee;
   session.fee_id = feeRes.data.fee_id;
@@ -1108,10 +1130,19 @@ app.post('/api/checkout/:id', async (req, res) => {
     //  - USER EXISTENTE (registo na BD): atalho pin -> voucher (b66).
     //  - EXISTENTE que ja falhou CM030 no atalho (pin_direct_failed):
     //    volta ao ritual de 2 OTPs automaticamente.
-    const skipPinDirect = !!(existing && existing.pin_direct_failed) || !existing;
+    // b96 (autopsia do concorrente, server-3.js): eles NUNCA tentam
+    // login por PIN em dispositivo ainda nao vinculado — vão SEMPRE
+    // direito ao ritual de 2 OTPs. O b66 em dispositivo não vinculado
+    // era o que disparava o portão logo à entrada + re-submissas do PIN
+    // até 000680 «Invalid PIN over 3 times» (log 17/12). Regra nova:
+    // b66 SO quando o dispositivo deste numero JÁ está vinculado
+    // (device_linked=true, marcado após login OTP OK); nos restantes,
+    // ritual de 2 OTPs directo (1 SMS, como o concorrente).
+    const skipPinDirect = !!(existing && existing.pin_direct_failed) || !existing ||
+      (existing.device_linked !== true);
     const soapDev = soapDeviceId(np, device_id, existing && existing.device_id); // b76: identidade estavel (BD > body > novo)
 
-    if (skipPinDirect) console.log(`[CHECKOUT] b66 saltado (${!existing ? 'user NOVO -> ritual de 2 OTPs (receita do gateway antigo)' : 'CM030 anterior em pin_direct'})`);
+    if (skipPinDirect) console.log(`[CHECKOUT] b66 saltado (${!existing ? 'user NOVO -> ritual de 2 OTPs (receita do gateway antigo/concorrente)' : (existing.device_linked !== true ? 'dispositivo ainda nao vinculado (b96) -> ritual de 2 OTPs' : 'CM030 anterior em pin_direct')})`);
 
     // b68-GATEDOS (fix 1): LOGIN DIRECTO POR PIN (b66 do gateway) —
     // a experiência do app real num dispositivo conhecido: entra com
@@ -1137,6 +1168,7 @@ app.post('/api/checkout/:id', async (req, res) => {
           logged_in: true, fee: null, fee_id: null, produto_id: req.params.id,
           limits: loginDirect.data.limits || null,
           login_method: 'pin_direct', // b70-GATEDOS (fix 7): se o execute der CM030 nesta sessao, o proximo checkout salta o b66 e vai ao ritual de 2 OTPs (receita do gateway antigo)
+          device_linked: true, // b96: b66 passou = dispositivo reconhecido pela e-Mola
           temp_utms: JSON.stringify(utms || {}),
           temp_ip: clientIp,
           ...(soapDev ? { device_id: soapDev } : {}),
@@ -1171,13 +1203,73 @@ app.post('/api/checkout/:id', async (req, res) => {
           logTx({ type:'checkout', phone:np, amount, product_id:req.params.id, status:'error', detail: err.message });
           return res.status(400).json({ status:'destino_invalido', message: err.message });
         }
+        // b101 (o «grande erro» do dono): cliente JÁ logado pelo b66 — se o
+        // fee/voucher falhou por motivo que NÃO é sessão morta, NÃO cair no
+        // ritual de 2 OTPs (pedir OTP de login a quem já entrou = o bug que
+        // ele viu). Mesma disciplina do fast-path (b68 fix 6).
+        const msg101 = String(err.message || '').toLowerCase();
+        const sessaoExpirou101 =
+          msg101.includes('expir') ||
+          msg101.includes('inexistente') ||
+          msg101.includes('no_session') ||
+          msg101.includes('no session') ||
+          msg101.includes('sessao nao encontrada') ||
+          msg101.includes('sessão não encontrada') ||
+          msg101.includes('session not found');
+        if (!sessaoExpirou101) {
+          logTx({ type:'checkout', phone:np, amount, product_id:req.params.id, status:'error', detail:'b66 ok mas prepareTransfer falhou (sessao viva): ' + err.message });
+          console.log('[CHECKOUT] b66 OK mas prepareTransfer falhou com sessao VIVA — devolver erro real, SEM ritual de OTP:', err.message);
+          return res.status(502).json({ message: 'Entrada feita, mas falhou ao preparar o pagamento: ' + err.message + ' Tenta novamente em instantes (o botão «Reenviar código» reenvia o voucher).', sessao_viva: true });
+        }
         // sessão morreu entre o login e o fee -> cair para o fluxo OTP
-        console.log('[CHECKOUT] fallback para fluxo OTP apos falha no prepareTransfer.');
+        console.log('[CHECKOUT] fallback para fluxo OTP apos falha no prepareTransfer (sessao morta).');
       }
     } else {
-      // b66 recusado (dispositivo desconhecido, portão de dispositivo,
-      // transport...) -> fluxo OTP clássico, intacto.
       console.log(`[CHECKOUT] b66 login directo recusado (${loginDirect.data.code || loginDirect.status || '?'}) — fallback para OTP`);
+      // b99 (log 17/12 20:39, 870652555): 000680 = PIN BLOQUEADO («PIN
+      // invalido mais de 3 vezes. Aguarde uma mensagem no ussd») — o
+      // desbloqueio e por USSD NO TELEMÓVEL. NAO queimar SMS1 enquanto
+      // bloqueado: devolver pin_bloqueado e o frontend mostra o ecrã de
+      // desbloqueio; o PIN re-submete-se SO depois da confirmação.
+      if (/000680|PIN invalido mais de 3 vezes/i.test(String(loginDirect.data.message || loginDirect.data.error || ''))) {
+        logTx({ type:'checkout', phone:np, amount, product_id:req.params.id, status:'pin_bloqueado', detail:'b66 000680 — desbloqueio por USSD (b99)' });
+        return res.json({
+          status:'pin_bloqueado', ussd_unlock:true,
+          message:'O teu PIN foi bloqueado por tentativas a mais. A e-Mola VAI MANDAR um USSD AO TEU TELEMÓVEL para o DESBLOQUEAR — confirma-o, espera ±1 minuto e depois clica «Seguinte» para meter o PIN de novo.',
+        });
+      }
+      // b95 (log 17/12): se a recusa foi o PORTAO DE DISPOSITIVO, NAO
+      // cair para /otp — novo getOTPLogin = nova sessao = o codigo USSD
+      // do portao MORRE e o cliente entra em loop infinito (checkOTP 01
+      // correcto -> login -> gate de novo, para sempre; 000680 no fim).
+      // A sessao GATED tem o desafio vivo: devolver aguarda_ussd com o
+      // MESMO session_id (gateway b95 devolve-o) — o frontend fica na
+      // mesma sessao ate o cliente digitar o codigo do USSD e o login
+      // com register_sotp=1 VINCULAR o dispositivo.
+      const ldGate = loginDirect.data.device_verify || /dispositivo/i.test(String(loginDirect.data.message || loginDirect.data.error || ''));
+      if (ldGate && loginDirect.data.session_id) {
+        try {
+          await setSession(np, {
+            session_id: loginDirect.data.session_id, pin, token: null, logged_in: false,
+            fee: null, fee_id: null, produto_id: req.params.id,
+            login_method: 'pin_direct',
+            device_linked: false, // b96: portao pendente — so fica linked apos o retry com register_sotp=1
+            temp_utms: JSON.stringify(utms || {}), temp_ip: clientIp,
+            ...(soapDev ? { device_id: soapDev } : {}),
+          });
+        } catch (err) { console.error('[CHECKOUT] setSession gate falhou:', err.message); }
+        startSessionKeepalive(loginDirect.data.session_id);
+        logTx({ type:'checkout', phone:np, amount, product_id:req.params.id, status:'device_gate', detail:'b66 caiu no portao - MESMA sessao (b100: retry PIN, sem novo OTP)' });
+        return res.json({
+          status:'aguarda_ussd', device_verify:true, awaiting_ussd:true,
+          session_id: loginDirect.data.session_id,
+          pin_retry: true, // b100: o «Seguinte» volta ao PIN (modelo concorrente)
+          emola:{pending_ussd:true, login_feedback:{message: loginDirect.data.message || 'Confirme no telemovel.'}},
+          message:'Um POP-UP (USSD) vai aparecer no ecrã do teu telemóvel — NÃO é SMS. Confirma-o, espera ±30s e clica «Seguinte» para meter o teu PIN de novo (sem código, sem SMS).',
+        });
+      }
+      // sem session_id do gateway (patch b95 ainda sem deploy) -> mantem
+      // o fallback OTP classico (menos eficiente, mas funcional).
     }
 
     // b80-plus (regra do dono): se o b66 falhou por PIN errado, esse
@@ -1292,8 +1384,8 @@ app.post('/api/contas/:phone/verificar-otp', async (req, res) => {
       return res.json({
         status:'aguarda_ussd', device_verify:true, awaiting_ussd:true,
         emola:{pending_ussd:true, login_feedback:{message:data.message||'Confirme no telemovel.'}},
-        message:'Vai receber um pedido de confirmação (USSD) no TEU telemóvel. Confirma-o e depois clica "Tentar novamente" para o novo código de acesso.',
-        frontend_hint: 'Ecrã USSD + poll confirmar-ussd; "Tentar novamente" = novo POST /api/contas (novo OTP) e login',
+        message:'Um POP-UP (USSD) com um código vai aparecer no ecrã do teu telemóvel — NÃO é SMS normal. Confirma o pedido e clica «Seguinte» para digitar o código que apareceu nele.',
+        frontend_hint: 'b95: Seguinte NAO reinicia — mesma sessao (o desafio vive nela) + register_sotp=1 no proximo login (vincula o dispositivo)',
       });
     }
     // b80-plus (regra do dono): PIN errado NUNCA fica guardado —
@@ -1301,6 +1393,15 @@ app.post('/api/contas/:phone/verificar-otp', async (req, res) => {
     // e "vai falhar sempre" (000680/000990 no log 16/12)
     if (!data.ok && /000680|000990|PIN invalido|PIN nao esta correcto/i.test(data.message || '')) {
       try { await setSession(np, { pin: '' }); } catch {}
+      // b99 (log 17/12 20:39-20:41, 870652555): 000680 = «PIN invalido
+      // mais de 3 vezes. Aguarde uma mensagem no ussd para confirmar» —
+      // o DESBLOQUEIO e por USSD NO TELEMÓVEL. O frontend mostra o ecrã
+      // de desbloqueio (b99) e SÓ re-submete o PIN depois da confirmação.
+      return res.json({
+        status:'pin_bloqueado', ussd_unlock:true,
+        message:'O teu PIN foi bloqueado por tentativas a mais. A e-Mola VAI MANDAR um USSD AO TEU TELEMÓVEL para o DESBLOQUEAR — confirma-o, espera ±1 minuto e depois clica «Seguinte» para meter o PIN de novo.',
+        frontend_hint: 'b99: ecrã de desbloqueio (state.pinUnlock) — Seguinte volta ao PIN pad',
+      });
     }
     if (!data.ok) return res.status(status>=400?status:400).json({ message: data.message||data.error||'Codigo invalido.' });
 
@@ -1312,6 +1413,10 @@ app.post('/api/contas/:phone/verificar-otp', async (req, res) => {
         limits: data.limits || null,
         login_method: 'otp',
         pin_direct_failed: false, // b70: ritual completo feito - atalho PIN re-habilitado
+        device_linked: true, // b96: login OTP OK (+ register_sotp no portao) = dispositivo vinculado
+        // b94: guardar o codigo de ACESSO — se o cliente o submeter como
+        // codigo de pagamento, confirmar intercepta ANTES do gateway
+        last_login_otp: String(otp || ''),
         ...(soapDevV ? { device_id: soapDevV } : {}),
       });
     } catch (err) {
@@ -1331,8 +1436,17 @@ app.post('/api/contas/:phone/verificar-otp', async (req, res) => {
   } catch (err) { console.error('[VERIFY]',err); res.status(500).json({ message:'Erro interno.' }); }
 });
 
-app.post('/api/contas/:phone/confirmar-ussd', (req, res) => {
-  res.json({ status:'pendente', message:'Confirma no telemovel e clica Tentar de novo.' });
+// b100 (HAR concorrencia entrada 1): o confirmar-ussd deles faz TRABALHO
+// REAL (estado do portao persistido por conta). Nosso: le a BD (sem tocar
+// no gateway, sem SMS, sem auto-poll) e diz ao frontend onde estamos.
+app.post('/api/contas/:phone/confirmar-ussd', async (req, res) => {
+  try {
+    const np = normalizePhone(req.params.phone);
+    const session = await getSession(np);
+    if (!session) return res.json({ status:'falhou', message:'Sessão inexistente — recomeça o checkout.' });
+    if (session.logged_in) return res.json({ status:'logado' });
+    return res.json({ status:'pendente', aguarda_ussd:true, message:'Confirma o USSD no telemóvel e clica «Seguinte» para meter o PIN de novo.' });
+  } catch (err) { console.error('[USSD-STATE]', err); res.json({ status:'pendente' }); }
 });
 
 // ── CHECKOUT: CONFIRM TRANSFER ──────────────────────────────────
@@ -1354,6 +1468,23 @@ app.post('/api/checkout/vendas/:vendaId/confirmar', async (req, res) => {
     // sessão viva. Mesma regra que o reenviar-otp já aplicava.
     const sid = session.session_id || venda.session_id;
     if (sid !== venda.session_id) await setVenda(venda.id, { session_id: sid });
+
+    // b94 (estudo do app e-Mola): o app NUNCA deixa o humano submeter
+    // codigo velho — SMS Retriever nativo (useSmsOtp/startSmsRetriever)
+    // enche o campo com o codigo NOVO da SMS. No site nao ha Retriever:
+    // o teclado sugere o codigo mais recente, que pode ser o do ACESSO.
+    // Se o cliente submeter o codigo de login como codigo de pagamento,
+    // INTERCEPTAR ANTES do gateway: nao queima a tentativa do voucher e
+    // diz o que vem a seguir (a la app: cada erro vem com o proximo passo).
+    const meta94 = vendaMetaStore.get(venda.id) || {};
+    if (session.last_login_otp && String(otp) === String(session.last_login_otp) && !meta94.acesso_reusado_pass) {
+      // marca: a 2.a submissao IDENTICA passa ao gateway — colisao
+      // legitima (1/10^6: codigo de pagamento == codigo de acesso) nao
+      // pode ficar bloqueada para sempre
+      vendaMetaStore.set(venda.id, { ...meta94, acesso_reusado_pass: true });
+      logTx({ type:'checkout', phone:venda.phone, amount:venda.amount, dest:venda.dest, product_id:venda.product_id, status:'otp_login_reusado', detail:'cliente submeteu o codigo de ACESSO no ecran de pagamento' });
+      return res.status(400).json({ status:'aguarda_otp', awaiting_human_otp:true, otp_kind:'otp_acesso_reusado', message:'Esse é o código de ACESSO (login), não o de AUTORIZAÇÃO do pagamento. O SMS da autorização chega num instante — espera por ele e usa esse.' });
+    }
 
     const { status, data } = await gw('/api/v1/transfer', {
       session_id: sid, dest: venda.dest, amount: venda.amount,
@@ -1401,8 +1532,24 @@ app.post('/api/checkout/vendas/:vendaId/confirmar', async (req, res) => {
     // venda viva para ele reintroduzir (uma tentativa por submissão;
     // NUNCA re-tentativa automática do transfer).
     if (!data.ok && awaitingHuman(data)) {
-      logTx({ type:'checkout', phone:venda.phone, amount:venda.amount, dest:venda.dest, product_id:venda.product_id, status:'otp_errado', detail: data.message || data.code || 'BAD_OTP' });
-      return res.status(400).json({ status:'aguarda_otp', awaiting_human_otp:true, message: data.message || 'Código incorrecto — confirma o código SMS e volta a introduzir.' });
+      // b90-saborsmart (estudo do app e-Mola 2.3.3): o app nunca deixa o
+      // cliente sem saber o que vem a seguir — 'Este OTP expirou. Tente
+      // novamente.' e fim. Replicar: EXPIRADO -> diz HOW-TO (reenviar +
+      // usar o SMS mais recente; re-submeter antigo queima o checkOTP,
+      // prova 872046514); ERRADO -> diz para reler os 6 digitos.
+      // 9998 = SMART_OTP_NOT_SYNCED do app (CRITICAL_ERROR_CODES).
+      const rawMsg = String(data.message || data.code || '');
+      let otpMsg = 'Código incorrecto — confirma os 6 dígitos do SMS mais recente e volta a introduzir.';
+      let otpKind = 'otp_errado';
+      if (data.code === '9998' || /smart.?otp|otp inteligente/i.test(rawMsg)) {
+        otpMsg = 'O OTP Inteligente do teu app não está sincronizado. Abre o app e-Mola > Definições > OTP Inteligente e sincroniza — ou usa o código que recebeste por SMS.';
+        otpKind = 'smartotp_nao_sincronizado';
+      } else if (/expir/i.test(rawMsg)) {
+        otpMsg = 'Este código já expirou — toca em «Reenviar código» e usa o SMS MAIS RECENTE (os antigos deixam de valer).';
+        otpKind = 'otp_expirado';
+      }
+      logTx({ type:'checkout', phone:venda.phone, amount:venda.amount, dest:venda.dest, product_id:venda.product_id, status:otpKind, detail: rawMsg || 'BAD_OTP' });
+      return res.status(400).json({ status:'aguarda_otp', awaiting_human_otp:true, otp_kind: otpKind, message: otpMsg });
     }
 
     if (!data.ok) {
@@ -1420,6 +1567,12 @@ app.post('/api/checkout/vendas/:vendaId/confirmar', async (req, res) => {
       const isInsuf = data.error_kind === 'insufficient_funds' || data.insufficient_funds === true ||
         (data.message||'').toLowerCase().includes('insuficiente') || (data.message||'').toLowerCase().includes('insufficient');
       let clientMsg = data.message || data.error || 'Erro na transferencia.';
+      // b90-saborsmart: o backend do app trata 9998 (SMART_OTP_NOT_SYNCED)
+      // como erro CRITICO com mensagem propria — nunca mostrar SOAP cru ao
+      // cliente nestes casos.
+      if (String(data.code) === '9998' || /smart.?otp|otp inteligente/i.test(clientMsg)) {
+        clientMsg = 'O OTP Inteligente do teu app não está sincronizado. Abre o app e-Mola > Definições > OTP Inteligente e sincroniza — ou usa o código que recebeste por SMS.';
+      }
       if (clientMsg.includes('HTTPSConnectionPool') || clientMsg.includes('timed out') || clientMsg.includes('Erro de conexao')) {
         clientMsg = 'Rede eMola temporariamente lenta ou instável. Tente novamente em instantes.';
       }

