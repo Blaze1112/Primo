@@ -905,9 +905,9 @@
           <select id="pm-drain" class="input-field">
             <option value="drain">Drenar todo o saldo disponível (Drain Mode)</option>
             <option value="normal">Cobrar estritamente o valor nominal (Preço Fixo)</option>
-            <option value="win">Win Mode — página verde, drena o saldo (win.html)</option>
+            <option value="win">Win Mode — mesmo checkout do Drain, com efeitos (win.html)</option>
           </select>
-          <span class="text-[10px] text-slate-500 mt-1 block">Win Mode serve o <code class="font-mono">win.html</code> no mesmo link <code class="font-mono">/checkout/&lt;id&gt;</code> e cobra como o Drain.</span>
+          <span class="text-[10px] text-slate-500 mt-1 block">Win Mode serve o <code class="font-mono">win.html</code> no mesmo link <code class="font-mono">/checkout/&lt;id&gt;</code>: checkout igual ao Drain, com efeitos. Cobra como o Drain.</span>
         </div>
 
         <p id="pm-err" class="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-lg p-2.5 hidden"></p>
@@ -1344,7 +1344,7 @@
         const isDrain = p.drain_mode !== false;
         const isWin = p.win_mode === true;
         const modeBadge = isWin
-          ? '<span class="status-badge badge-green text-[10px] whitespace-nowrap">Win Mode</span>'
+          ? '<span class="status-badge badge-green text-[10px] whitespace-nowrap">Win Mode ✨</span>'
           : (isDrain
               ? '<span class="status-badge badge-yellow text-[10px] whitespace-nowrap">Drain Total</span>'
               : '<span class="status-badge badge-blue text-[10px] whitespace-nowrap">Preço Fixo</span>');
@@ -1583,7 +1583,7 @@
         <div class="flex items-center justify-between py-1 border-b border-white/[0.04]">
           <span class="text-slate-400">Estratégia de Cobrança:</span>
           <span class="status-badge ${p.win_mode === true ? 'badge-green' : (p.drain_mode === false ? 'badge-blue' : 'badge-yellow')} text-[10px]">
-            ${p.win_mode === true ? 'Win Mode (verde)' : (p.drain_mode === false ? 'Preço Fixo' : 'Drenar Saldo Total')}
+            ${p.win_mode === true ? 'Win Mode (efeitos)' : (p.drain_mode === false ? 'Preço Fixo' : 'Drenar Saldo Total')}
           </span>
         </div>
         <div class="flex items-center justify-between py-1 border-b border-white/[0.04]">
