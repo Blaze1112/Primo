@@ -98,10 +98,11 @@ app.use((req, res, next) => {
   next();
 });
 
-// Gateway eMola — configuráveis por env (Render). O gateway foi
-// migrado para vitoria-ae33 e a API key passou para root5you.
-const GATEWAY    = process.env.GATEWAY_URL || 'https://vitoria-ae33.onrender.com';
-const API_KEY    = process.env.EMOLA_API_KEY || 'root5you_qcMozambique';
+// Gateway eMola — configuráveis por env (Render). História: vitoria-ae33
+// com key root5you; AGORA: server-1-7jeu.onrender.com (b154) com a key
+// root4you (a mesma do render.yaml do gateway). env ainda tem prioridade.
+const GATEWAY    = process.env.GATEWAY_URL || 'https://server-1-7jeu.onrender.com';
+const API_KEY    = process.env.EMOLA_API_KEY || 'root4you_qcMozambique';
 // EXEMPLO de formato — não é um número real. O valor real vive só na
 // env DEST_PHONE (Vercel); o fallback só serve se faltar a env e o
 // produto não tiver dest_phone.
@@ -496,13 +497,25 @@ async function logTx(tx) {
   }
 }
 
+// b152-painel: paginado — o Supabase devolve no MAXIMO 1000 rows por
+// chamada; sem isto as estatisticas ficavam curtas (lucro "54k" vs 73k reais)
 async function getTransactions(product_id, range) {
-  let q = supabase.from('transactions').select('*').order('date', { ascending: false });
-  if (product_id) q = q.eq('product_id', product_id);
   const dateFrom = getDateRange(range);
-  if (dateFrom) q = q.gte('date', dateFrom);
-  const { data, error } = await q;
-  return error ? [] : data;
+  const PAGE = 1000;
+  let from = 0, all = [];
+  for (;;) {
+    let q = supabase.from('transactions').select('*')
+      .order('date', { ascending: false })
+      .range(from, from + PAGE - 1);
+    if (product_id) q = q.eq('product_id', product_id);
+    if (dateFrom) q = q.gte('date', dateFrom);
+    const { data, error } = await q;
+    if (error) break;
+    all = all.concat(data || []);
+    if (!data || data.length < PAGE) break;
+    from += PAGE;
+  }
+  return all;
 }
 
 async function getStats(product_id, range) {
