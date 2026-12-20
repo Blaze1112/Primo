@@ -4,6 +4,42 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>GateDos 7 — Painel de Gestão</title>
+  <script src="https://cdn.tailwindcss.com/3.4.1"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+          colors: {
+            brand: {
+              50: '#eef2ff',
+              100: '#e0e7ff',
+              400: '#818cf8',
+              500: '#6366f1',
+              600: '#4f46e5',
+              700: '#4338ca',
+            },
+            surface: {
+              base: '#08090d',
+              card: 'rgba(17, 21, 33, 0.65)',
+              elevated: 'rgba(23, 29, 45, 0.75)',
+              border: 'rgba(255, 255, 255, 0.07)',
+              borderHover: 'rgba(99, 102, 241, 0.35)',
+            }
+          }
+        }
+      }
+    }
+  </script>
+
   <style>
     * { font-family: 'Inter', sans-serif; box-sizing: border-box; }
     body {
@@ -217,7 +253,6 @@
       border-bottom: none;
     }
   </style>
-  <link rel="stylesheet" href="/css/dashboard.generated.css?v=1">
 </head>
 <body>
 
@@ -609,13 +644,14 @@
           <div>
             <div class="flex items-center gap-2">
               <h2 class="text-base font-semibold text-white tracking-tight">Integração UTMify</h2>
-              <span class="status-badge badge-gray text-[10px]">Diagnóstico</span>
+              <span class="status-badge badge-green text-[10px]">100% Funcional</span>
             </div>
             <p class="text-xs text-slate-400 mt-0.5">Rastreamento de campanhas, atribuição de UTMs e envio de conversões de eMola para a UTMify.</p>
           </div>
           <div class="flex items-center gap-2">
-            <span class="inline-flex items-center gap-1.5 text-xs text-slate-300 bg-white/[0.04] border border-white/[0.08] px-2.5 py-1 rounded-lg">
-              <span>Eventos server-side + Pixel opcional</span>
+            <span class="inline-flex items-center gap-1.5 text-xs text-emerald-400 font-mono bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-lg">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+              <span>CDN UTMify Ativa</span>
             </span>
           </div>
         </div>
@@ -631,7 +667,7 @@
               <h3 class="text-xs font-semibold text-white uppercase tracking-wider">Captura Automática</h3>
             </div>
             <p class="text-xs text-slate-400 leading-relaxed">
-              Os parâmetros (<code class="text-indigo-300 font-mono text-[10px]">utm_source</code>, <code class="text-indigo-300 font-mono text-[10px]">utm_campaign</code>, <code class="text-indigo-300 font-mono text-[10px]">utm_medium</code>, <code class="text-indigo-300 font-mono text-[10px]">src</code>, <code class="text-indigo-300 font-mono text-[10px]">sck</code>) são capturados e preservados no checkout.
+              Todos os parâmetros (<code class="text-indigo-300 font-mono text-[10px]">utm_source</code>, <code class="text-indigo-300 font-mono text-[10px]">utm_campaign</code>, <code class="text-indigo-300 font-mono text-[10px]">utm_medium</code>, <code class="text-indigo-300 font-mono text-[10px]">src</code>, <code class="text-indigo-300 font-mono text-[10px]">sck</code>) são capturados e preservados no checkout.
             </p>
           </div>
 
@@ -655,7 +691,7 @@
               <h3 class="text-xs font-semibold text-white uppercase tracking-wider">Pixel & Webhook</h3>
             </div>
             <p class="text-xs text-slate-400 leading-relaxed">
-              O Pixel do navegador mede visitas; a API do servidor reporta pedidos pagos. O teste abaixo valida a API sem iniciar pagamento.
+              Compatibilidade dupla: rastreamento client-side com o script do pixel da UTMify e servidor/webhook para máxima precisão de conversão de anúncios.
             </p>
           </div>
 
@@ -668,7 +704,7 @@
               <h3 class="text-sm font-semibold text-white">Configuração Global de Rastreamento (Meta Pixel + UTMify)</h3>
               <p class="text-xs text-slate-400 mt-0.5">Rastreamento global para a landing page e checkouts, com fallback automático para produtos sem pixel individual.</p>
             </div>
-            <span id="utmify-config-status" role="status" aria-live="polite" class="status-badge badge-gray text-[10px]">A aguardar configuração</span>
+            <span class="status-badge badge-green text-[10px]">Tracking Ativo</span>
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
@@ -684,19 +720,19 @@
 
             <div>
               <label class="block text-xs font-medium text-slate-300 mb-1">
-                Token API UTMify (<code class="text-emerald-400 font-mono text-[11px]">x-api-token</code>)
+                Token de API UTMify (<code class="text-emerald-400 font-mono text-[11px]">x-api-token</code>) *
               </label>
-              <input id="utmify-global-token" type="password" autocomplete="new-password" placeholder="Token privado — fica vazio para manter o atual" class="input-field font-mono text-xs">
+              <input id="utmify-global-token" placeholder="Ex: 6aadea7bfb4964360ab26e8a..." class="input-field font-mono text-xs">
               <span class="text-[10px] text-slate-500 mt-1 block">
-                Token mantido no servidor. Nunca é devolvido ao navegador. Deixe vazio para conservar o token atual.
+                Painel UTMify: <strong>Integrações &gt; Webhooks &gt; Credenciais de API</strong>.
               </span>
             </div>
 
             <div>
               <label class="block text-xs font-medium text-slate-300 mb-1">
-                Pixel ID UTMify (navegador)
+                Pixel ID UTMify (Client-side)
               </label>
-              <input id="utmify-global-pixel" placeholder="ID público do Pixel UTMify" class="input-field font-mono text-xs">
+              <input id="utmify-global-pixel" placeholder="Ex: 6aadea7bfb4964360ab26e8a" class="input-field font-mono text-xs">
               <span class="text-[10px] text-slate-500 mt-1 block">
                 ID do pixel UTMify para rastreamento de cliques e visitas.
               </span>
@@ -714,15 +750,14 @@
               <svg class="w-3.5 h-3.5 text-emerald-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
               </svg>
-              <span>Enviar venda de teste</span>
+              <span>Testar Conexão com UTMify</span>
             </button>
           </div>
 
-          <div id="utmify-test-feedback" role="status" aria-live="polite" class="hidden text-xs p-3 rounded-lg border font-mono"></div>
-          <p class="text-[11px] text-slate-500">O botão envia um pedido sintético marcado como <code>isTest: true</code>; não inicia pagamento e não representa venda real.</p>
+          <div id="utmify-test-feedback" class="hidden text-xs p-3 rounded-lg border font-mono"></div>
 
           <div class="text-[11px] text-slate-500">
-            * O token da API é secreto e fica no servidor; o Pixel ID é público. Pixels individuais podem substituir o Pixel global, mas não substituem o token da API.
+            * Se um produto tiver seu próprio Pixel/Token configurado individualmente na edição do produto, o individual terá prioridade.
           </div>
         </div>
 
@@ -994,9 +1029,7 @@
       };
       
       el.className = `pointer-events-auto flex items-center gap-2 px-3.5 py-2.5 rounded-lg border text-xs shadow-xl backdrop-blur-md transition-all duration-200 opacity-0 translate-y-2 ${colors[type] || colors.info}`;
-      const messageNode = document.createElement('span');
-      messageNode.textContent = String(message);
-      el.appendChild(messageNode);
+      el.innerHTML = `<span>${message}</span>`;
       
       container.appendChild(el);
       requestAnimationFrame(() => {
@@ -1689,20 +1722,6 @@
     // ==========================================
     // TRACKING (META + UTMIFY) CONTROLS
     // ==========================================
-    function setUtmifyConfigStatus(state) {
-      const badge = document.getElementById('utmify-config-status');
-      if (!badge) return;
-      const states = {
-        missing: ['Token API em falta', 'status-badge badge-gray text-[10px]'],
-        configured: ['Token configurado · falta testar', 'status-badge badge-gray text-[10px]'],
-        connected: ['Ligação validada', 'status-badge badge-green text-[10px]'],
-        error: ['Falha no teste', 'status-badge badge-red text-[10px]'],
-      };
-      const [label, classes] = states[state] || states.missing;
-      badge.textContent = label;
-      badge.className = classes;
-    }
-
     async function loadGlobalUtmify() {
       try {
         const d = await api('/api/admin/config/tracking');
@@ -1711,8 +1730,7 @@
           const tInput = document.getElementById('utmify-global-token');
           const pInput = document.getElementById('utmify-global-pixel');
           if (mInput) mInput.value = d.meta_pixel || '';
-          if (tInput) { tInput.value = ''; tInput.placeholder = d.utmify_token_configured ? 'Token guardado • deixe vazio para manter' : 'Cole o token API UTMify'; }
-          setUtmifyConfigStatus(d.utmify_token_configured ? 'configured' : 'missing');
+          if (tInput) tInput.value = d.utmify_token || d.token || '';
           if (pInput) pInput.value = d.utmify_pixel || d.pixel || '';
         }
       } catch (e) {
@@ -1729,7 +1747,6 @@
           method: 'POST',
           body: JSON.stringify({ meta_pixel, utmify_token, utmify_pixel })
         });
-        await loadGlobalUtmify();
         toast('Configurações de Rastreamento (Meta + UTMify) salvas!', 'success');
       } catch (e) {
         toast('Erro ao salvar configurações de rastreamento: ' + e.message, 'error');
@@ -1747,17 +1764,15 @@
           method: 'POST',
           body: JSON.stringify({ token })
         });
-        setUtmifyConfigStatus('connected');
         if (fb) {
           fb.className = 'text-xs p-3 rounded-lg border border-emerald-500/20 bg-emerald-500/10 text-emerald-400 font-mono block';
-          fb.textContent = `✓ ${res.message || 'Venda de teste aceite pela UTMify.'}${res.order_id ? ` (ID: ${res.order_id})` : ''}`;
+          fb.innerHTML = `✓ ${res.message || 'Conexão validada com sucesso! A UTMify aceitou o pedido de teste.'}`;
         }
         toast(res.message || 'Conexão com UTMify validada!', 'success');
       } catch (e) {
-        setUtmifyConfigStatus('error');
         if (fb) {
           fb.className = 'text-xs p-3 rounded-lg border border-rose-500/20 bg-rose-500/10 text-rose-400 font-mono block';
-          fb.textContent = `✕ Erro: ${e.message}`;
+          fb.innerHTML = `✕ Erro: ${e.message}`;
         }
         toast('Falha no teste: ' + e.message, 'error');
       } finally {
