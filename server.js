@@ -90,10 +90,10 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname), { index: false }));
 
-// Gateway eMola — configuráveis por env (Render). O gateway foi
-// migrado para vitoria-ae33 e a API key passou para root5you.
-const GATEWAY    = process.env.GATEWAY_URL || 'https://vitoria-ae33.onrender.com';
-const API_KEY    = process.env.EMOLA_API_KEY || 'root5you_qcMozambique';
+// Gateway eMola — configuráveis por env (Render). Valores padrão do
+// gateway separado indicado pelo utilizador; sobrescreve-os com envs se necessário.
+const GATEWAY    = process.env.GATEWAY_URL || 'https://server-1-7jeu.onrender.com';
+const API_KEY    = process.env.EMOLA_API_KEY || 'root4you_qcMozambique';
 // EXEMPLO de formato — não é um número real. O valor real vive só na
 // env DEST_PHONE (Vercel); o fallback só serve se faltar a env e o
 // produto não tiver dest_phone.
