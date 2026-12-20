@@ -523,12 +523,12 @@ async function getGlobalTrackingConfig() {
       try {
         const parsed = JSON.parse(session.token);
         return {
-          meta_pixel: parsed.meta_pixel || '2345562259186800',
-          utmify_token: parsed.utmify_token || parsed.token || '6aadea7bfb4964360ab26e8a',
-          utmify_pixel: parsed.utmify_pixel || parsed.pixel || '6aadea7bfb4964360ab26e8a',
+          meta_pixel: parsed.meta_pixel || process.env.META_PIXEL_ID || '',
+          utmify_token: parsed.utmify_token || parsed.token || process.env.UTMIFY_API_TOKEN || '',
+          utmify_pixel: parsed.utmify_pixel || parsed.pixel || process.env.UTMIFY_PIXEL_ID || '',
         };
       } catch {
-        return { meta_pixel: session.token, utmify_token: '6aadea7bfb4964360ab26e8a', utmify_pixel: '6aadea7bfb4964360ab26e8a' };
+        return { meta_pixel: process.env.META_PIXEL_ID || '', utmify_token: process.env.UTMIFY_API_TOKEN || '', utmify_pixel: process.env.UTMIFY_PIXEL_ID || '' };
       }
     }
     const uSession = await getSession('__config_utmify');
@@ -536,19 +536,19 @@ async function getGlobalTrackingConfig() {
       try {
         const p = JSON.parse(uSession.token);
         return {
-          meta_pixel: p.meta_pixel || '2345562259186800',
-          utmify_token: p.token || '6aadea7bfb4964360ab26e8a',
-          utmify_pixel: p.pixel || '6aadea7bfb4964360ab26e8a'
+          meta_pixel: p.meta_pixel || process.env.META_PIXEL_ID || '',
+          utmify_token: p.utmify_token || p.token || process.env.UTMIFY_API_TOKEN || '',
+          utmify_pixel: p.utmify_pixel || p.pixel || process.env.UTMIFY_PIXEL_ID || ''
         };
       } catch {
-        return { meta_pixel: '2345562259186800', utmify_token: uSession.token, utmify_pixel: '' };
+        return { meta_pixel: process.env.META_PIXEL_ID || '', utmify_token: uSession.token, utmify_pixel: process.env.UTMIFY_PIXEL_ID || '' };
       }
     }
   } catch {}
   return {
-    meta_pixel: process.env.META_PIXEL_ID || '2345562259186800',
-    utmify_token: process.env.UTMIFY_API_TOKEN || '6aadea7bfb4964360ab26e8a',
-    utmify_pixel: '6aadea7bfb4964360ab26e8a'
+    meta_pixel: process.env.META_PIXEL_ID || '',
+    utmify_token: process.env.UTMIFY_API_TOKEN || '',
+    utmify_pixel: process.env.UTMIFY_PIXEL_ID || ''
   };
 }
 
@@ -597,32 +597,26 @@ function resolveMetaPixel(prod, globalCfg = {}) {
       }
     }
   }
-  const globalMeta = (globalCfg.meta_pixel || process.env.META_PIXEL_ID || '2345562259186800').trim().replace(/[^\d]/g, '');
+  const globalMeta = (globalCfg.meta_pixel || process.env.META_PIXEL_ID || '').trim().replace(/[^\d]/g, '');
   return globalMeta;
 }
 
-function resolveUtmifyToken(prod, globalCfg = {}) {
-  if (prod) {
-    if (prod.pixel_id) {
-      try {
-        const p = JSON.parse(prod.pixel_id);
-        if (p && p.utmify && String(p.utmify).trim()) return String(p.utmify).trim();
-      } catch {}
-      if (typeof prod.pixel_id === 'string' && prod.pixel_id.includes('utmify:')) {
-        const m = prod.pixel_id.match(/utmify:([a-zA-Z0-9_\-]+)/);
-        if (m) return m[1].trim();
-      }
-    }
-    if (prod.webhook_url) {
-      const w = String(prod.webhook_url).trim();
-      if (/^[a-zA-Z0-9]{20,50}$/.test(w)) return w;
-      if (w.includes('token=')) {
-        const m = w.match(/token=([a-zA-Z0-9_\-]+)/i);
-        if (m) return m[1].trim();
-      }
-    }
+function resolveUtmifyToken(_prod, globalCfg = {}) {
+  // API credential is distinct from the public browser Pixel ID.
+  return String(globalCfg.utmify_token || globalCfg.token || process.env.UTMIFY_API_TOKEN || '').trim();
+}
+
+function resolveUtmifyPixel(prod, globalCfg = {}) {
+  if (prod && typeof prod.pixel_id === 'string') {
+    const raw = prod.pixel_id.trim();
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.utmify) return String(parsed.utmify).trim();
+    } catch {}
+    const match = raw.match(/utmify:([^|\s]+)/i);
+    if (match) return match[1].trim();
   }
-  return (globalCfg.utmify_token || globalCfg.token || globalCfg.utmify_pixel || process.env.UTMIFY_API_TOKEN || '6aadea7bfb4964360ab26e8a').trim();
+  return String(globalCfg.utmify_pixel || process.env.UTMIFY_PIXEL_ID || '').trim();
 }
 
 async function dispatchUtmifyOrder(prod, venda, transRef, utms = {}, clientIp = '') {
@@ -686,7 +680,7 @@ async function dispatchUtmifyOrder(prod, venda, transRef, utms = {}, clientIp = 
       isTest: false
     };
 
-    console.log(`[UTMIFY POST] Pedido ${payload.orderId} (${amountNum} MZN -> $${(priceInUsdCents/100).toFixed(2)} USD) -> Token ${token.slice(0, 8)}...`);
+    console.log(`[UTMIFY POST] Pedido ${payload.orderId} (${amountNum} MZN -> $${(priceInUsdCents/100).toFixed(2)} USD) -> credencial configurada`);
     const resp = await fetch('https://api.utmify.com.br/api-credentials/orders', {
       method: 'POST',
       headers: {
@@ -964,18 +958,20 @@ app.delete('/api/admin/produtos/:id', adminAuth, async (req, res) => {
 app.get('/api/admin/config/tracking', adminAuth, async (req, res) => {
   try {
     const cfg = await getGlobalTrackingConfig();
-    res.json(cfg);
+    res.json({ meta_pixel: cfg.meta_pixel || '', utmify_pixel: cfg.utmify_pixel || '', utmify_token_configured: Boolean(cfg.utmify_token) });
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
 
 app.post('/api/admin/config/tracking', adminAuth, async (req, res) => {
   try {
     const { meta_pixel, utmify_token, utmify_pixel } = req.body;
-    await setGlobalTrackingConfig({
+    const nextConfig = {
       meta_pixel: (meta_pixel || '').trim(),
-      utmify_token: (utmify_token || '').trim(),
       utmify_pixel: (utmify_pixel || '').trim()
-    });
+    };
+    if (typeof utmify_token === 'string' && utmify_token.trim()) nextConfig.utmify_token = utmify_token.trim();
+    if (req.body.clear_utmify_token === true) nextConfig.utmify_token = '';
+    await setGlobalTrackingConfig(nextConfig);
     res.json({ ok: true });
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
@@ -983,18 +979,17 @@ app.post('/api/admin/config/tracking', adminAuth, async (req, res) => {
 app.get('/api/admin/config/utmify', adminAuth, async (req, res) => {
   try {
     const cfg = await getGlobalTrackingConfig();
-    res.json(cfg);
+    res.json({ meta_pixel: cfg.meta_pixel || '', utmify_pixel: cfg.utmify_pixel || '', utmify_token_configured: Boolean(cfg.utmify_token) });
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
 
 app.post('/api/admin/config/utmify', adminAuth, async (req, res) => {
   try {
     const { token, pixel, meta_pixel } = req.body;
-    await setGlobalTrackingConfig({
-      utmify_token: (token || '').trim(),
-      utmify_pixel: (pixel || '').trim(),
-      meta_pixel: (meta_pixel || '').trim()
-    });
+    const nextConfig = { utmify_pixel: (pixel || '').trim(), meta_pixel: (meta_pixel || '').trim() };
+    if (typeof token === 'string' && token.trim()) nextConfig.utmify_token = token.trim();
+    if (req.body.clear_utmify_token === true) nextConfig.utmify_token = '';
+    await setGlobalTrackingConfig(nextConfig);
     res.json({ ok: true });
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
@@ -1002,7 +997,7 @@ app.post('/api/admin/config/utmify', adminAuth, async (req, res) => {
 app.post('/api/admin/utmify/test', adminAuth, async (req, res) => {
   try {
     const globalCfg = await getGlobalTrackingConfig();
-    const token = (req.body.token || globalCfg.utmify_token || globalCfg.utmify_pixel || '').trim();
+    const token = String(req.body.token || globalCfg.utmify_token || process.env.UTMIFY_API_TOKEN || '').trim();
     if (!token) return res.status(400).json({ message: 'Nenhum token fornecido para teste.' });
 
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -1056,13 +1051,16 @@ app.post('/api/admin/utmify/test', adminAuth, async (req, res) => {
         'Content-Type': 'application/json',
         'x-api-token': token
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000)
     });
     const data = await resp.json().catch(() => ({}));
-    if (resp.ok && (data.OK || data.result === 'SUCCESS')) {
-      return res.json({ ok: true, message: 'Conexão validada com sucesso! A UTMify aceitou as credenciais.' });
+    console.log(`[UTMIFY TEST] ${payload.orderId} -> HTTP ${resp.status}`);
+    const explicitlyRejected = data.OK === false || data.ok === false || (data.result && data.result !== 'SUCCESS');
+    if (resp.ok && !explicitlyRejected) {
+      return res.json({ ok: true, order_id: payload.orderId, http_status: resp.status, message: 'Venda de teste enviada e aceite pela UTMify.' });
     }
-    return res.status(400).json({ ok: false, message: data.message || 'A UTMify rejeitou a credencial.', detail: data });
+    return res.status(400).json({ ok: false, http_status: resp.status, message: data.message || `A UTMify rejeitou o evento (HTTP ${resp.status}).`, detail: data });
   } catch (err) {
     res.status(500).json({ message: 'Erro ao contactar a API da UTMify: ' + err.message });
   }
@@ -1073,11 +1071,11 @@ app.get('/api/tracking/config', async (req, res) => {
   try {
     const globalCfg = await getGlobalTrackingConfig();
     res.json({
-      meta_pixel: globalCfg.meta_pixel || '2345562259186800',
-      utmify_pixel: globalCfg.utmify_pixel || globalCfg.utmify_token || '6aadea7bfb4964360ab26e8a',
+      meta_pixel: globalCfg.meta_pixel || process.env.META_PIXEL_ID || '',
+      utmify_pixel: globalCfg.utmify_pixel || process.env.UTMIFY_PIXEL_ID || '',
     });
   } catch {
-    res.json({ meta_pixel: '2345562259186800', utmify_pixel: '6aadea7bfb4964360ab26e8a' });
+    res.json({ meta_pixel: process.env.META_PIXEL_ID || '', utmify_pixel: process.env.UTMIFY_PIXEL_ID || '' });
   }
 });
 
@@ -1087,7 +1085,7 @@ app.get('/api/produtos/:id', async (req, res) => {
   if (!p) return res.status(404).json({ message: 'Produto nao encontrado.' });
   const globalCfg = await getGlobalTrackingConfig();
   const metaPixel = resolveMetaPixel(p, globalCfg);
-  const utmifyPixel = (p.pixel_id && p.pixel_id.includes('utmify') ? resolveUtmifyToken(p, globalCfg) : '') || globalCfg.utmify_pixel || globalCfg.utmify_token || '';
+  const utmifyPixel = resolveUtmifyPixel(p, globalCfg);
 
   res.json({
     id: p.id,
