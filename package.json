@@ -5,7 +5,9 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "migrate": "node migrate.mjs",
+    "migrate:schema": "node migrate.mjs --schema"
   },
   "engines": {
     "node": ">=22"

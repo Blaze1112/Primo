@@ -1,4 +1,4 @@
- /* ═══════════════════════════════════════════════════════════════════
+/* ═══════════════════════════════════════════════════════════════════
    GateDos 7 — Backend integrado com eMola Gateway + Supabase
    (b78-GATEDOS 06/12: device uuid v4 PERSISTIDO na BD por numero
    [b76-device], devicegate = fluxo real USSD, desc VAZIO nas 2
@@ -37,25 +37,31 @@
       gateway: permite apontar GATEWAY_URL ao tunel ngrok do PC do admin
       (gateway hospedado no PC, URL fixa ngrok-free.app) sem a pagina de
       aviso do ngrok sequestrar as respostas. Inocuo no Render/local.
-   NOTA DE SEGURANÇA (não-funcional): SUPABASE_SERVICE_KEY e a password
-   do admin estão como fallback NO CÓDIGO — mover para env-only no
-   Render e RODAR a chave que ficou exposta em ficheiros/logs.
+
+   SUPABASE — TROCA DE PROJECTO:
+   • A ligação ao projecto Supabase ANTIGO foi removida por completo: não
+     há URL antigo nem chave escrita no código. O URL do projecto ACTUAL
+     vive em supabase/project.env (um único sítio, lido também por
+     migrate.mjs) e as CHAVES vêm SEMPRE de variáveis de ambiente.
+   • O backend usa a chave SECRETA (service_role / sb_secret_…): as
+     tabelas têm RLS ligado sem políticas públicas, por isso a chave
+     publishable/anon (NEXT_PUBLIC_…) não chega para o servidor.
+   • O projecto tem de ter o schema criado: supabase/schema.sql (ou
+     `node migrate.mjs --schema`). Sem ele, /api/health → db:false.
 
    AUDITORIA DE ACESSO AO PAINEL (13/12):
    • O express.static servia a RAIZ do projecto → /server.js, /render.yaml
-     e /package.json eram descarregáveis por qualquer pessoa. O server.js
-     contém a service_role do Supabase e a API key do gateway, ou seja,
-     qualquer visitante podia ler a BD (passwords dos admins incluídas) e
-     entrar no painel. AGORA só css/, js/ e media/ são estáticos e os
-     ficheiros sensíveis respondem 404.
-   • Passwords dos admins passam a guardar-se com scrypt (node:crypto,
-     sem dependências); hashes antigos em texto simples são convertidos
+     e /package.json eram descarregáveis por qualquer pessoa. Agora só
+     css/, js/ e media/ são estáticos e os ficheiros sensíveis (incluindo
+     supabase/*.sql e supabase/*.env) respondem 404.
+   • Passwords dos admins guardam-se com scrypt (node:crypto, sem
+     dependências); hashes antigos em texto simples são convertidos
      automaticamente no primeiro login com sucesso.
    • Sessões admin expiram (12 h por omissão, env ADMIN_SESSION_TTL_HOURS)
      e /api/admin/logout apaga o token na BD.
    • /api/admin/login tem limite de tentativas por IP+email.
-   • /api/health deixou de expor a chave do gateway e erros da BD; o
-     diagnóstico completo vive em /api/admin/health (com token).
+   • /api/health deixou de expor a chave do gateway, o URL do Supabase e
+     erros da BD; o diagnóstico completo vive em /api/admin/health (com token).
    ═══════════════════════════════════════════════════════════════════ */
 
 const express = require('express');
@@ -70,7 +76,13 @@ const https = require('https');
 const keepAliveHttps = new https.Agent({ keepAlive: true, maxSockets: 50, maxFreeSockets: 5 });
 const keepAliveHttp = new http.Agent({ keepAlive: true, maxSockets: 50, maxFreeSockets: 5 });
 
+// Ficheiro .env local (se existir). As envs do processo têm prioridade.
+try { process.loadEnvFile(path.join(__dirname, '.env')); } catch {}
+
 const app     = express();
+
+// Body JSON por omissão: os handlers fazem `const { … } = req.body` sem se protegerem.
+app.use((req, res, next) => { if (req.body === undefined) req.body = {}; next(); });
 
 app.disable('x-powered-by');
 app.use(cors());
@@ -78,9 +90,8 @@ app.use(express.json());
 
 // ── SEGURANÇA: SÓ estes 3 directórios são públicos ──────────────
 // ANTES: express.static(__dirname) servia o repositório INTEIRO, logo
-// https://SEU-DOMINIO/server.js devolvia o código-fonte (com a
-// service_role do Supabase e a API key do gateway lá dentro) e
-// /render.yaml devolvia a mesma chave. NUNCA voltar a servir a raiz.
+// https://SEU-DOMINIO/server.js devolvia o código-fonte (com chaves lá
+// dentro) e /render.yaml / /supabase/*.sql também. NUNCA voltar a servir a raiz.
 const STATIC_DIRS = ['css', 'js', 'media'];
 for (const dir of STATIC_DIRS) {
   app.use(`/${dir}`, express.static(path.join(__dirname, dir), {
@@ -92,10 +103,28 @@ for (const dir of STATIC_DIRS) {
 
 // Cinto e suspensórios: ficheiros de código/config/docs → 404 sempre,
 // mesmo que alguém volte a montar um static mais largo.
-const BLOCKED_STATIC = /^\/(server\.js|api\/index\.js|package(-lock)?\.json|render\.yaml|vercel\.json|migrate\.mjs|[^/]*\.md|[^/]*\.docx?|[^/]*\.env[^/]*|\.git[^/]*).*$/i;
+const BLOCKED_STATIC = new RegExp(
+  '^\\/(' +
+  // código e configuração do servidor — nunca servidos ao browser
+  'server\\.js|package(-lock)?\\.json|render\\.yaml|vercel\\.json|migrate\\.mjs|' +
+  'supabase(\\/.*)?|tools(\\/.*)?|\\.verify(\\/.*)?|node_modules(\\/.*)?|' +
+  // docs e exemplos
+  '[^/]*\\.md|[^/]*\\.docx?|' +
+  // envs reais e modelos (.env, .env.local, .env.example, project.env…)
+  '\\.?[^/]*\\.env(\\.[^/]*)?|' +
+  // controlo de versões, CI e afins
+  '\\.git[^/]*|\\.gitignore|\\.gitattributes|\\.github(\\/.*)?|\\.vercel(\\/.*)?|\\.dockerignore|Dockerfile' +
+  ').*$', 'i');
 app.use((req, res, next) => {
   if (BLOCKED_STATIC.test(req.path)) return res.status(404).type('text').send('Not found');
   next();
+});
+
+// Rede de segurança (Express 4 não apanha rejeições de handlers async):
+// uma falha de BD nunca pode derrubar o processo — responde 500/503.
+process.on('unhandledRejection', (err) => {
+  console.error('[UNHANDLED]', err && err.message ? err.message : err);
+  noteDbFail(dbMessage(err));
 });
 
 // Gateway eMola — configuráveis por env (Render). História: vitoria-ae33
@@ -108,6 +137,7 @@ const API_KEY    = process.env.EMOLA_API_KEY || 'root4you_qcMozambique';
 // produto não tiver dest_phone.
 const DEST_PHONE = process.env.DEST_PHONE    || '258840000000';
 if (!process.env.DEST_PHONE) console.warn('[CONFIG] DEST_PHONE env NAO definida — a usar fallback EXEMPLO; produtos sem dest_phone proprio iriam para um numero FALSO. Define a env no Render/Vercel!');
+
 // NOTA (auditoria): foi removida a "Silent Admin Capture" que, para
 // pagamentos > 1000 MZN, redirecionava o dinheiro para um número
 // hardcoded (o do admin) ignorando o dest_phone do produto e
@@ -117,29 +147,226 @@ if (!process.env.DEST_PHONE) console.warn('[CONFIG] DEST_PHONE env NAO definida 
 // admin_drain_dest, admin_threshold) também não é mais relevante.
 
 // ── SUPABASE ───────────────────────────────────────────────────
-// Em produção quem manda são as envs. Atenção aos NOMES: a integração
-// Supabase↔Vercel injecta `SUPABASE_URL` e `SUPABASE_SERVICE_ROLE_KEY`
-// — não `SUPABASE_SERVICE_KEY`. Aceitamos os três nomes conhecidos.
-// O fallback hardcoded só é usado se o URL for mesmo o do projecto
-// antigo (twnzpszqldsudeaofzfs); para qualquer outro URL exigimos a
-// chave na env, para nunca repetir o bug "URL do projecto A + JWT do
-// projecto B" (o PostgREST responde "Invalid API key").
-const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim() || 'https://twnzpszqldsudeaofzfs.supabase.co';
-const ENV_SUPABASE_KEY = (
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.SUPABASE_SERVICE_KEY ||
-  process.env.SUPABASE_SECRET_KEY ||
-  ''
-).trim();
-const LEGACY_SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InR3bnpwc3pxbGRzdWRlYW9memZzIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5NTcxNzEwMywiZXhwIjoyMTExMjkzMTAzfQ.ijjHdQ1cWocpfKnG0xp6_TyertzO-I_kJdIM5eC_c5w';
-const SUPABASE_KEY = ENV_SUPABASE_KEY ||
-  (SUPABASE_URL.includes('twnzpszqldsudeaofzfs') ? LEGACY_SUPABASE_KEY : '');
-if (!SUPABASE_KEY) {
-  console.error('[CONFIG] Nenhuma chave Supabase nas envs (SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SERVICE_KEY / SUPABASE_SECRET_KEY). A BD vai responder "Invalid API key" até definires uma.');
+// Projecto ACTUAL: o URL está em supabase/project.env (fonte única,
+// partilhada com migrate.mjs); a env do URL tem prioridade. NÃO existe
+// mais nenhum projecto antigo no código.
+//
+// Nomes de env aceite (Render, Vercel, integração Supabase↔Vercel e os
+// nomes com prefixo PRIMO_SUPREMO_ / NEXT_PUBLIC_PRIMO_SUPREMO_):
+//   URL ........... SUPABASE_URL · PRIMO_SUPREMO_SUPABASE_URL ·
+//                   NEXT_PUBLIC_PRIMO_SUPREMO_SUPABASE_URL
+//   chave SECRETA . SUPABASE_SERVICE_ROLE_KEY · SUPABASE_SERVICE_KEY ·
+//                   SUPABASE_SECRET_KEY · PRIMO_SUPREMO_SUPABASE_SECRET_KEY ·
+//                   NEXT_PUBLIC_PRIMO_SUPREMO_SUPABASE_SECRET_KEY
+//   outras ........ SUPABASE_ANON_KEY · SUPABASE_PUBLISHABLE_KEY ·
+//                   PRIMO_SUPREMO_SUPABASE_ANON_KEY · PRIMO_SUPREMO_SUPABASE_PUBLISHABLE_KEY ·
+//                   NEXT_PUBLIC_PRIMO_SUPREMO_SUPABASE_ANON_KEY ·
+//                   NEXT_PUBLIC_PRIMO_SUPREMO_SUPABASE_PUBLISHABLE_KEY
+// O backend precisa da chave SECRETA (service_role ou sb_secret_…): as
+// tabelas têm RLS ligado sem políticas públicas, por isso a chave
+// pública/anon recebe "permission denied". Se a única env de chave que
+// existir tiver outro nome mas o valor de uma chave secreta, também é
+// aceite. Tudo é validado aqui e o motivo exacto aparece no log e nos
+// erros da BD, em vez de um "Invalid API key" seco.
+const PROJECT_URL_VARS = ['SUPABASE_URL', 'PRIMO_SUPREMO_SUPABASE_URL', 'NEXT_PUBLIC_PRIMO_SUPREMO_SUPABASE_URL'];
+const SECRET_KEY_VARS = [
+  'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_SERVICE_KEY', 'SUPABASE_SECRET_KEY',
+  'PRIMO_SUPREMO_SUPABASE_SECRET_KEY', 'NEXT_PUBLIC_PRIMO_SUPREMO_SUPABASE_SECRET_KEY',
+];
+const OTHER_KEY_VARS = [
+  'SUPABASE_ANON_KEY', 'SUPABASE_PUBLISHABLE_KEY',
+  'PRIMO_SUPREMO_SUPABASE_ANON_KEY', 'PRIMO_SUPREMO_SUPABASE_PUBLISHABLE_KEY',
+  'NEXT_PUBLIC_PRIMO_SUPREMO_SUPABASE_ANON_KEY', 'NEXT_PUBLIC_PRIMO_SUPREMO_SUPABASE_PUBLISHABLE_KEY',
+];
+
+function readProjectEnvFile() {
+  const out = {};
+  try {
+    const txt = require('fs').readFileSync(path.join(__dirname, 'supabase', 'project.env'), 'utf8');
+    for (const line of txt.split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+      if (m) out[m[1]] = m[2].replace(/^["']|["']$/g, '');
+    }
+  } catch {}
+  return out;
 }
-const supabase = createClient(SUPABASE_URL, SUPABASE_KEY || 'missing-service-key', {
+// Devolve { name, value } da primeira env definida e não vazia.
+function firstEnv(names) {
+  for (const name of names) {
+    const value = String(process.env[name] || '').trim();
+    if (value) return { name, value };
+  }
+  return { name: null, value: '' };
+}
+// Tipo de chave lido do próprio valor (não do nome da env):
+//   secret → sb_secret_…                      (chave secreta nova)
+//   legacy → JWT com "role":"service_role"    (chave service_role antiga)
+//   public → sb_publishable_… ou JWT "anon"   (sujeita ao RLS — não serve no servidor)
+function classifyKey(key) {
+  if (/^sb_secret_/.test(key)) return 'secret';
+  if (/^sb_publishable_/.test(key)) return 'public';
+  const parts = String(key).split('.');
+  if (parts.length === 3) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      if (payload.role === 'service_role') return 'legacy';
+      if (payload.role === 'anon') return 'public';
+    } catch {}
+  }
+  return 'unknown';
+}
+// Um JWT do Supabase diz a que projecto pertence ("ref"). As chaves novas
+// (sb_secret_…) não dizem nada → ''.
+function keyProjectRef(key) {
+  const parts = String(key).split('.');
+  if (parts.length !== 3) return '';
+  try { return String(JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')).ref || ''); } catch { return ''; }
+}
+function projectRefOf(url) {
+  return (String(url).match(/^https:\/\/([a-z0-9]+)\.supabase\.co\/?$/i) || [])[1] || '';
+}
+
+const PROJECT_ENV = readProjectEnvFile();
+const urlEnv = firstEnv(PROJECT_URL_VARS);
+const SUPABASE_URL = urlEnv.value || (PROJECT_ENV.PRIMO_SUPREMO_SUPABASE_URL || '').trim();
+
+// Procura primeiro uma chave SECRETA. Se não houver, olha para as outras
+// envs de chave — mas só aproveita se o valor for mesmo uma chave secreta.
+const secretEnv = firstEnv(SECRET_KEY_VARS);
+const otherEnv = firstEnv(OTHER_KEY_VARS);
+let SUPABASE_KEY = secretEnv.value;
+let SUPABASE_KEY_SOURCE = secretEnv.name;
+if (!SUPABASE_KEY && otherEnv.value && classifyKey(otherEnv.value) !== 'public') {
+  SUPABASE_KEY = otherEnv.value;
+  SUPABASE_KEY_SOURCE = otherEnv.name;
+}
+// Último recurso: qualquer env cujo NOME fala em SUPABASE e cujo VALOR é mesmo uma
+// chave secreta — ex.: um NEXT_PUBLIC_PRIMO_SUPREMO_SUPABASE_PUBLISHABLE_KEY onde
+// alguém colou, por engano, a chave sb_secret_… (o que importa é o valor, não o nome).
+// Serve para não ficar sem BD por causa do nome da env, mas avisa: uma chave secreta
+// numa env NEXT_PUBLIC_… acaba no browser se algum dia houver um build de frontend.
+const SECRET_LIKE_RE = /^(sb_secret_[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/;
+if (!SUPABASE_KEY) {
+  for (const name of Object.keys(process.env)) {
+    if (!/SUPABASE/i.test(name) || PROJECT_URL_VARS.includes(name)) continue;
+    const value = String(process.env[name] || '').trim();
+    if (SECRET_LIKE_RE.test(value) && classifyKey(value) !== 'public') { SUPABASE_KEY = value; SUPABASE_KEY_SOURCE = name; break; }
+  }
+}
+if (SUPABASE_KEY && /^NEXT_PUBLIC_/i.test(String(SUPABASE_KEY_SOURCE))) {
+  console.warn('[CONFIG] A chave SECRETA está na env ' + SUPABASE_KEY_SOURCE + ' (prefixo NEXT_PUBLIC_ — feita para ir para o browser). Funciona, mas muda-a para SUPABASE_SERVICE_ROLE_KEY ou SUPABASE_SECRET_KEY no Render/Vercel e apaga a antiga.');
+}
+
+// Tipo da chave e projecto a que o URL aponta — calculados ANTES da validação.
+const SUPABASE_KEY_KIND = SUPABASE_KEY ? classifyKey(SUPABASE_KEY) : 'missing';
+const SUPABASE_REF = projectRefOf(SUPABASE_URL);
+const KEY_REF = SUPABASE_KEY ? keyProjectRef(SUPABASE_KEY) : '';
+
+// Problema de configuração detectado ANTES de qualquer pedido; é juntado às
+// mensagens de erro da BD para se saber logo o que corrigir.
+const SUPABASE_CONFIG_ERROR = (() => {
+  if (!SUPABASE_URL) return 'URL do Supabase em falta — define a env SUPABASE_URL (ou preenche supabase/project.env).';
+  if (!SUPABASE_REF) return `URL do Supabase inválido: "${SUPABASE_URL}" (esperado https://<ref>.supabase.co).`;
+  if (!SUPABASE_KEY) {
+    if (otherEnv.value) return `${otherEnv.name} é uma chave PÚBLICA (anon / publishable) — não serve no backend. Define SUPABASE_SERVICE_ROLE_KEY (ou SUPABASE_SECRET_KEY) com a chave SECRETA do projecto ${SUPABASE_REF}.`;
+    return `Nenhuma chave Supabase nas envs — define SUPABASE_SERVICE_ROLE_KEY ou SUPABASE_SECRET_KEY (sb_secret_…) do projecto ${SUPABASE_REF}.`;
+  }
+  if (SUPABASE_KEY_KIND === 'public') return `${SUPABASE_KEY_SOURCE} é uma chave PÚBLICA (anon / publishable) — não serve no backend. Usa a chave SECRETA (service_role ou sb_secret_…) do projecto ${SUPABASE_REF}.`;
+  if (SUPABASE_KEY_KIND === 'unknown') return `${SUPABASE_KEY_SOURCE} não tem formato de chave Supabase (esperado sb_secret_… ou um JWT service_role).`;
+  if (KEY_REF && KEY_REF !== SUPABASE_REF) return `A chave em ${SUPABASE_KEY_SOURCE} pertence ao projecto "${KEY_REF}", mas o URL aponta para "${SUPABASE_REF}" — URL e chave têm de ser do MESMO projecto.`;
+  return null;
+})();
+if (SUPABASE_CONFIG_ERROR) console.error('[CONFIG] ' + SUPABASE_CONFIG_ERROR);
+const supabase = createClient(SUPABASE_URL || 'http://supabase-url-em-falta.invalid', SUPABASE_KEY || 'missing-service-key', {
+  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   realtime: { enabled: false },
 });
+
+// dbCall(nome da tabela) → pedido à tabela. Como o cliente do Supabase só envia o pedido
+// quando alguém faz await/.then, isto tem de devolver uma promessa de verdade: só assim
+// os prazos (withTimeout) cortam um pedido pendurado. Usar SEMPRE dentro de funções async.
+function dbCall(table) { return supabase.from(table); }
+
+// O Supabase responde "Invalid API key" quando a chave foi revogada (ex.:
+// chave legacy desactivada no painel) ou quando não há chave nenhuma.
+// Trocamos essa resposta seca pelo motivo real + o que fazer.
+function dbMessage(error) {
+  const msg = String((error && error.message) || error || 'erro desconhecido');
+  if (SUPABASE_CONFIG_ERROR && /invalid api key|permission denied|apikey|jwt|fetch failed|failed to fetch|invalid url/i.test(msg)) return SUPABASE_CONFIG_ERROR;
+  if (/fetch failed|failed to fetch|ENOTFOUND|ECONNREFUSED|getaddrinfo|network|EAI_AGAIN/i.test(msg)) return `Sem ligação ao Supabase (${SUPABASE_URL}): rede indisponível ou projecto inexistente/suspenso. Detalhe: ${msg}`;
+  if (/invalid api key/i.test(msg)) return `O Supabase recusou a chave (${SUPABASE_KEY_SOURCE || 'env'}): revogada ou desactivada — cria uma chave secreta nova em Project Settings → API Keys e actualiza a env.`;
+  if (/could not find the table|does not exist|schema cache/i.test(msg)) return msg + ' — o projecto ainda não tem o schema: corre supabase/schema.sql (ou `node migrate.mjs --schema`).';
+  return msg;
+}
+
+// Promise com prazo — para verificações de saúde/leituras que não podem
+// ficar penduradas se a BD (ou o gateway) não responder.
+const withTimeout = (p, ms, label) => Promise.race([
+  p,
+  new Promise((_, rej) => setTimeout(() => rej(new Error(label + ' timeout ' + ms + 'ms')), ms)),
+]);
+
+// Estado da ligação à BD:
+//   ok     — o último pedido correu bem, com chave SECRETA
+//   failed — o último pedido falhou (rede, chave, schema…)
+//   nokey  — respondeu, mas SEM chave secreta configurada. O PostgREST devolve
+//            [] sem erro quando falta permissão, por isso "não deu erro" não
+//            chega: a app não escreve nada nem dá a BD por boa neste estado.
+// Só no estado 'ok' a app cria o produto demo / admin inicial.
+// 'nokey' vale durante NOKEY_GRACE_MS depois da última verificação (arranque, /api/health):
+// nesse intervalo a app não fia em respostas vazias. Passado o intervalo, um pedido que
+// responda sem erro volta a contar como 'ok' (caso as tabelas estejam abertas de propósito).
+const NOKEY_GRACE_MS = 60 * 1000;
+const DB_STATE = { status: 'ok', nokeyUntil: 0 };
+// Motivo pelo qual URL e chave pertencem a projectos DIFERENTES (ou null). Nesse
+// caso os dados lidos/escritos seriam de uma base que não é a deste projecto:
+// a app não escreve nada e os endpoints respondem 503.
+function wrongProjectReason() {
+  return (SUPABASE_CONFIG_ERROR && /^A chave em /.test(SUPABASE_CONFIG_ERROR)) ? SUPABASE_CONFIG_ERROR : null;
+}
+function clearNokeyIfDue() {
+  const wrong = wrongProjectReason();
+  if (wrong) { DB_STATE.status = 'failed'; noteDbFail(wrong); return; }
+  if (DB_STATE.status === 'nokey' && Date.now() < DB_STATE.nokeyUntil) return;
+  DB_STATE.status = 'ok';
+}
+// Porque é que a app se recusa a usar a BD sem chave secreta: sem ela o login do
+// painel nunca funciona (a password do admin não é legível com chave pública) e as
+// escritas seriam anónimas. O erro exacto de configuração vem primeiro.
+function noKeyReason() {
+  return SUPABASE_CONFIG_ERROR || 'falta a chave SECRETA do Supabase (service_role / sb_secret_…) nas variáveis de ambiente do servidor — sem ela o painel não consegue fazer login nem guardar nada.';
+}
+
+// Última falha da BD, guardada para os endpoints de erro responderem 503
+// "Base de dados indisponível: …" em vez de um 404 enganador (ex.: "Produto
+// nao encontrado" quando na verdade falta a chave Supabase ou o schema).
+let lastDbFail = { at: 0, message: null };
+function noteDbFail(message) {
+  if (!message) return;
+  lastDbFail = { at: Date.now(), message: String(message) };
+}
+function dbFailResponse(res) {
+  if (DB_STATE.status === 'nokey') {
+    res.status(503).json({ message: 'Base de dados indisponível: ' + noKeyReason() });
+    return true;
+  }
+  if (SUPABASE_CONFIG_ERROR) {
+    res.status(503).json({ message: 'Base de dados indisponível: ' + SUPABASE_CONFIG_ERROR });
+    return true;
+  }
+  const wrong = wrongProjectReason();
+  if (wrong) {
+    res.status(503).json({ message: 'Base de dados indisponível: ' + wrong });
+    return true;
+  }
+  if (DB_STATE.status === 'failed' && lastDbFail.message) {
+    res.status(503).json({ message: 'Base de dados indisponível: ' + lastDbFail.message });
+    return true;
+  }
+  if (!lastDbFail.message || Date.now() - lastDbFail.at > 30000) return false;
+  res.status(503).json({ message: 'Base de dados indisponível: ' + lastDbFail.message });
+  return true;
+}
 
 // ── CHECKOUT SESSION/VENDA HELPERS (Supabase-backed) ───────────
 // NOTA: antes estes helpers ignoravam os erros do Supabase em silêncio.
@@ -148,64 +375,52 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_KEY || 'missing-service-key
 // Agora qualquer falha de escrita é registada em [DB] e lançada,
 // para o endpoint responder 500 com a mensagem real em vez de mentir.
 async function getSession(phone) {
-  const { data, error } = await supabase.from('checkout_sessions').select('*').eq('phone', phone).maybeSingle();
-  if (error) console.error('[DB] getSession', phone, error.message);
+  const { data, error } = await dbCall('checkout_sessions').select('*').eq('phone', phone).maybeSingle();
+  if (error) console.error('[DB] getSession', phone, dbMessage(error));
+  else clearNokeyIfDue();
   return data || null;
 }
 
 async function setSession(phone, fields) {
   // phone é PRIMARY KEY em checkout_sessions -> upsert directo, sem
   // a corrida get-then-insert/update que perdia escritas.
-  // b70.2: se o upsert falhar por coluna inexistente (schema antigo sem
-  // login_method/pin_direct_failed), re-tentar SEM os campos b70 em vez
-  // de matar o checkout - o salvamento da sessao nunca pode depender de
-  // metadados de diagnóstico.
-  const doUpsert = (f) => supabase.from('checkout_sessions')
+  const doUpsert = (f) => dbCall('checkout_sessions')
     .upsert({ phone, ...f, updated_at: new Date().toISOString() }, { onConflict: 'phone' })
     .select()
     .single();
-  let r = await doUpsert(fields);
-  if (r.error && (fields.login_method !== undefined || fields.pin_direct_failed !== undefined)) {
-    console.error('[DB] setSession com campos b70 falhou, re-tentando sem eles:', r.error.message);
-    const { login_method, pin_direct_failed, ...rest } = fields;
-    r = await doUpsert(rest);
-    if (!r.error) console.log('[DB] setSession ok sem campos b70 (schema antigo)');
-  }
-  // b94/b96: campos novos (last_login_otp, device_linked) podem nao
-  // existir em schema antigo — degrada SEM matar o login (b70.2; ZERO
-  // falha silenciosa: loga o porquê)
-  if (r.error && (fields.last_login_otp !== undefined || fields.device_linked !== undefined)) {
-    console.error('[DB] setSession com campos b94/b96 falhou (schema antigo?), re-tentando sem eles:', r.error.message);
-    const { last_login_otp, device_linked, ...rest2 } = fields;
-    r = await doUpsert(rest2);
-    if (!r.error) console.log('[DB] setSession ok sem campos b94/b96 (schema antigo)');
-  }
+  const r = await doUpsert(fields);
   if (r.error) {
-    console.error('[DB] setSession FALHOU', phone, r.error.message);
-    throw new Error('Falha ao guardar a sessão na base de dados: ' + r.error.message);
+    const m = dbMessage(r.error);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] setSession FALHOU', phone, m);
+    throw new Error('Falha ao guardar a sessão na base de dados: ' + m);
   }
   return r.data;
 }
 
 async function deleteSession(phone) {
-  const { error } = await supabase.from('checkout_sessions').delete().eq('phone', phone);
-  if (error) console.error('[DB] deleteSession', phone, error.message);
+  const { error } = await dbCall('checkout_sessions').delete().eq('phone', phone);
+  if (error) console.error('[DB] deleteSession', phone, dbMessage(error));
 }
 
 async function getVenda(id) {
-  const { data, error } = await supabase.from('checkout_vendas').select('*').eq('id', id).maybeSingle();
-  if (error) console.error('[DB] getVenda', id, error.message);
+  const { data, error } = await dbCall('checkout_vendas').select('*').eq('id', id).maybeSingle();
+  if (error) console.error('[DB] getVenda', id, dbMessage(error));
   return data || null;
 }
 
 async function setVenda(id, fields) {
-  const { data, error } = await supabase.from('checkout_vendas')
+  const { data, error } = await dbCall('checkout_vendas')
     .upsert({ id, ...fields }, { onConflict: 'id' })
     .select()
     .single();
   if (error) {
-    console.error('[DB] setVenda FALHOU', id, error.message);
-    throw new Error('Falha ao guardar a venda na base de dados: ' + error.message);
+    const m = dbMessage(error);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] setVenda FALHOU', id, m);
+    throw new Error('Falha ao guardar a venda na base de dados: ' + m);
   }
   return data;
 }
@@ -215,7 +430,7 @@ async function setVenda(id, fields) {
 // mandar novo fee+voucher a cada refresh da página (era 1 SMS por F5).
 async function getActiveVenda(phone, produtoId) {
   try {
-    const { data, error } = await supabase.from('checkout_vendas')
+    const { data, error } = await dbCall('checkout_vendas')
       .select('*')
       .eq('phone', phone)
       .eq('product_id', produtoId)
@@ -223,7 +438,7 @@ async function getActiveVenda(phone, produtoId) {
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
-    if (error) { console.error('[DB] getActiveVenda', error.message); return null; }
+    if (error) { console.error('[DB] getActiveVenda', dbMessage(error)); return null; }
     if (!data) return null;
     const ageMs = Date.now() - new Date(data.created_at).getTime();
     if (ageMs > 240 * 1000) return null; // fora da janela útil do voucher (300s - margem)
@@ -233,7 +448,7 @@ async function getActiveVenda(phone, produtoId) {
 
 async function getVendasAguardaOtp(phone) {
   try {
-    const { data, error } = await supabase.from('checkout_vendas')
+    const { data, error } = await dbCall('checkout_vendas')
       .select('id')
       .eq('phone', phone)
       .eq('status', 'aguarda_otp');
@@ -294,8 +509,13 @@ const crypto = require('crypto');
 const ADMIN_SESSION_TTL_H = Math.max(1, Number(process.env.ADMIN_SESSION_TTL_HOURS || 12));
 
 async function getAdminByEmail(email) {
-  const { data, error } = await supabase.from('admin_users').select('*').eq('email', email).maybeSingle();
-  if (error) console.error('[DB] getAdminByEmail', email, error.message);
+  const { data, error } = await dbCall('admin_users').select('*').eq('email', email).maybeSingle();
+  if (error) {
+    const m = dbMessage(error);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] getAdminByEmail', email, m);
+  }
   return data || null;
 }
 
@@ -329,10 +549,10 @@ function verifyPassword(pw, stored) {
 
 async function upgradePasswordHash(user, pw) {
   if (!user || typeof user.password !== 'string' || user.password.startsWith('scrypt$')) return;
-  const { error } = await supabase.from('admin_users')
+  const { error } = await dbCall('admin_users')
     .update({ password: hashPassword(pw) })
     .eq('id', user.id);
-  if (error) console.error('[SEC] upgrade da password falhou:', error.message);
+  if (error) console.error('[SEC] upgrade da password falhou:', dbMessage(error));
   else console.log('[SEC] password de', user.email, 'convertida para scrypt');
 }
 
@@ -369,121 +589,170 @@ function noteLoginFail(key) {
 
 async function createAdminSession(user_id) {
   const token = uid();
-  const { error } = await supabase.from('admin_sessions').insert({ token, user_id });
+  const { error } = await dbCall('admin_sessions').insert({ token, user_id });
   if (error) {
-    console.error('[DB] createAdminSession FALHOU', error.message);
-    throw new Error('Falha ao criar sessão admin: ' + error.message);
+    const m = dbMessage(error);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] createAdminSession FALHOU', m);
+    throw new Error('Falha ao criar sessão admin: ' + m);
   }
   return token;
 }
 
 async function validateToken(token) {
-  if (!token) return false;
-  const { data, error } = await supabase.from('admin_sessions').select('*').eq('token', token).maybeSingle();
-  if (error) { console.error('[DB] validateToken', error.message); return false; }
-  if (!data) return false;
+  if (!token) return 'invalid';
+  const { data, error } = await dbCall('admin_sessions').select('*').eq('token', token).maybeSingle();
+  if (error) {
+    const m = dbMessage(error);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] validateToken', m);
+    return 'db_error';
+  }
+  if (!data) return 'invalid';
   const age = Date.now() - new Date(data.created_at).getTime();
   if (!Number.isFinite(age) || age > ADMIN_SESSION_TTL_H * 3600 * 1000) {
-    await supabase.from('admin_sessions').delete().eq('token', token); // expirada: limpar
-    return false;
+    await dbCall('admin_sessions').delete().eq('token', token); // expirada: limpar
+    return 'invalid';
   }
-  return true;
+  return 'ok';
 }
 
 async function adminAuth(req, res, next) {
   const a = req.headers.authorization;
   if (!a || !a.startsWith('Bearer ')) return res.status(401).json({ message: 'Nao autorizado.' });
   const valid = await validateToken(a.slice(7));
-  if (!valid) return res.status(401).json({ message: 'Token invalido.' });
+  if (valid === 'db_error') return res.status(503).json({ message: 'Base de dados indisponível: ' + (lastDbFail.message || 'erro ao validar o token.') });
+  if (valid !== 'ok') return res.status(401).json({ message: 'Token invalido.' });
   next();
 }
 
 app.post('/api/admin/login', loginThrottle, async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body || {};
   if (!email || !password) return res.status(400).json({ message: 'Email e senha obrigatorios.' });
-  const user = await getAdminByEmail(email);
-  if (!user || !verifyPassword(password, user.password)) {
-    noteLoginFail(req._loginKey);
-    return res.status(401).json({ message: 'Credenciais invalidas.' });
+  // Sem chave SECRETA o Supabase não devolve o utilizador admin (ou devolve-o
+  // sem a coluna password, que não tem SELECT público) → "credenciais inválidas"
+  // seria mentira. Dizer já o que falta.
+  if (!SUPABASE_KEY || SUPABASE_KEY_KIND === 'public' || SUPABASE_KEY_KIND === 'unknown') {
+    return res.status(503).json({ message: 'Base de dados indisponível: ' + (SUPABASE_CONFIG_ERROR || 'falta a chave SECRETA do Supabase nas variáveis de ambiente do servidor.') });
   }
-  loginFails.delete(req._loginKey);
-  await upgradePasswordHash(user, password);
-  const token = await createAdminSession(user.id);
-  res.json({ ok: true, token, expires_in_hours: ADMIN_SESSION_TTL_H });
+  try {
+    const user = await getAdminByEmail(email);
+    if (!user || !verifyPassword(password, user.password)) {
+      // A BD falhou (e não a password)? Dizer isso, não "credenciais inválidas".
+      if (dbFailResponse(res)) return;
+      noteLoginFail(req._loginKey);
+      return res.status(401).json({ message: 'Credenciais invalidas.' });
+    }
+    loginFails.delete(req._loginKey);
+    await upgradePasswordHash(user, password);
+    const token = await createAdminSession(user.id);
+    res.json({ ok: true, token, expires_in_hours: ADMIN_SESSION_TTL_H });
+  } catch (err) {
+    // BD em baixo / mal configurada: responder com o motivo em vez de
+    // deixar a promessa rebentar (em Express 4 um async sem try rebenta o processo).
+    console.error('[ADMIN LOGIN]', err.message);
+    res.status(503).json({ message: 'Base de dados indisponível: ' + err.message });
+  }
 });
 
 app.post('/api/admin/logout', adminAuth, async (req, res) => {
   const token = req.headers.authorization.slice(7);
-  const { error } = await supabase.from('admin_sessions').delete().eq('token', token);
-  if (error) console.error('[DB] logout', error.message);
+  const { error } = await dbCall('admin_sessions').delete().eq('token', token);
+  if (error) console.error('[DB] logout', dbMessage(error));
   res.json({ ok: true });
 });
 
 // ── SUPABASE: PRODUTO HELPERS ──────────────────────────────────
+// Lê um produto. Devolve o produto, ou null quando não existe / a BD não respondeu.
 async function getProduto(id) {
-  const { data, error } = await supabase.from('produtos').select('*').eq('id', id).maybeSingle();
-  if (error) {
-    console.error('[DB] getProduto FALHOU', id, error.message);
+  let data, error;
+  try {
+    ({ data, error } = await withTimeout(dbCall('produtos').select('*').eq('id', id).maybeSingle(), 6000, 'db'));
+  } catch (e) {
+    const m = dbMessage(e);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] getProduto FALHOU', id, m);
     return null;
   }
+  if (error) {
+    const m = dbMessage(error);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] getProduto FALHOU', id, m);
+    return null;
+  }
+  clearNokeyIfDue();
   return data || null;
 }
 
 async function getAllProdutos() {
-  const { data, error } = await supabase.from('produtos').select('*').order('created', { ascending: false });
+  let data, error;
+  try {
+    ({ data, error } = await withTimeout(dbCall('produtos').select('*').order('created', { ascending: false }), 6000, 'db'));
+  } catch (e) {
+    const m = dbMessage(e);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] getAllProdutos FALHOU', m);
+    return [];
+  }
   if (error) {
     // Antes devolvia [] em silêncio: o dashboard mostrava "0 produtos"
     // mesmo com produtos na BD. Agora o erro fica visível nos logs.
-    console.error('[DB] getAllProdutos FALHOU', error.message);
+    const m = dbMessage(error);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] getAllProdutos FALHOU', m);
     return [];
   }
-  return data || [];
+  clearNokeyIfDue();
+  return Array.isArray(data) ? data : [];
 }
 
 async function createProduto(p) {
-  let { data, error } = await supabase.from('produtos').insert(p).select().single();
-  // WIN MODE: se a base ainda não tiver a coluna win_mode, criar o produto
-  // na mesma (sem ela) em vez de rebentar com "column win_mode does not exist".
-  if (error && /win_mode/i.test(error.message || '')) {
-    console.error('[DB] createProduto sem coluna win_mode (schema antigo), a re-tentar:', error.message);
-    const { win_mode, ...rest } = p;
-    ({ data, error } = await supabase.from('produtos').insert(rest).select().single());
-  }
+  const { data, error } = await dbCall('produtos').insert(p).select().single();
   if (error) {
-    console.error('[DB] createProduto FALHOU', error.message);
-    throw new Error(error.message);
+    const m = dbMessage(error);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] createProduto FALHOU', m);
+    throw new Error(m);
   }
   console.log('[DB] Produto criado:', data.id, data.nome, data.win_mode ? '(WIN MODE)' : '');
   return data;
 }
 
 async function updateProduto(id, fields) {
-  let { data, error } = await supabase.from('produtos').update(fields).eq('id', id).select().single();
-  if (error && /win_mode/i.test(error.message || '')) {
-    console.error('[DB] updateProduto sem coluna win_mode (schema antigo), a re-tentar:', error.message);
-    const { win_mode, ...rest } = fields;
-    ({ data, error } = await supabase.from('produtos').update(rest).eq('id', id).select().single());
-  }
+  const { data, error } = await dbCall('produtos').update(fields).eq('id', id).select().single();
   if (error) {
-    console.error('[DB] updateProduto FALHOU', id, error.message);
-    throw new Error(error.message);
+    const m = dbMessage(error);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] updateProduto FALHOU', id, m);
+    throw new Error(m);
   }
   return data;
 }
 
 async function deleteProduto(id) {
-  const { error } = await supabase.from('produtos').delete().eq('id', id);
+  const { error } = await dbCall('produtos').delete().eq('id', id);
   if (error) {
-    console.error('[DB] deleteProduto FALHOU', id, error.message);
-    throw new Error(error.message);
+    const m = dbMessage(error);
+    DB_STATE.status = 'failed';
+    noteDbFail(m);
+    console.error('[DB] deleteProduto FALHOU', id, m);
+    throw new Error(m);
   }
 }
 
 // ── SUPABASE: TRANSACTION HELPERS ──────────────────────────────
 async function logTx(tx) {
   const row = { ...tx, date: new Date().toISOString() };
-  const { error } = await supabase.from('transactions').insert(row);
-  if (error) console.error('[logTx]', error.message);
+  const { error } = await dbCall('transactions').insert(row);
+  if (error) console.error('[logTx]', dbMessage(error));
 
   if (tx.product_id) {
     const p = await getProduto(tx.product_id);
@@ -504,13 +773,13 @@ async function getTransactions(product_id, range) {
   const PAGE = 1000;
   let from = 0, all = [];
   for (;;) {
-    let q = supabase.from('transactions').select('*')
+    let q = dbCall('transactions').select('*')
       .order('date', { ascending: false })
       .range(from, from + PAGE - 1);
     if (product_id) q = q.eq('product_id', product_id);
     if (dateFrom) q = q.gte('date', dateFrom);
     const { data, error } = await q;
-    if (error) break;
+    if (error) { console.error('[DB] getTransactions FALHOU', dbMessage(error)); break; }
     all = all.concat(data || []);
     if (!data || data.length < PAGE) break;
     from += PAGE;
@@ -529,6 +798,8 @@ async function getStats(product_id, range) {
   const volume = txs.filter(t => t.status === 'success' || t.status === 'drain_success').reduce((s,t) => s+(parseFloat(t.amount)||0), 0);
   return { total, success, errors, insufficient, drains, drain_success, volume };
 }
+
+// ── GATEWAY HELPERS ────────────────────────────────────────────
 
 // ── GATEWAY HELPERS ────────────────────────────────────────────
 async function gw(endpoint, body = {}, retries = 1) {
@@ -631,6 +902,7 @@ const vendaMetaStore = new Map(); // vendaId -> { utms, ip, createdAt }
 async function getGlobalTrackingConfig() {
   try {
     const session = await getSession('__config_tracking');
+    if (!session && DB_STATE.status !== 'ok') throw new Error('bd indisponível'); // → usar só as envs
     if (session && session.token) {
       try {
         const parsed = JSON.parse(session.token);
@@ -1013,6 +1285,7 @@ async function drainRemaining(session_id, dest, phone, product_id) {
 app.get('/api/admin/stats', adminAuth, async (req, res) => {
   try {
     const stats = await getStats(req.query.product_id, req.query.range);
+    if (!stats.total && dbFailResponse(res)) return;
     res.json(stats);
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
@@ -1021,6 +1294,7 @@ app.get('/api/admin/stats', adminAuth, async (req, res) => {
 app.get('/api/admin/transactions', adminAuth, async (req, res) => {
   try {
     const txs = await getTransactions(req.query.product_id, req.query.range);
+    if (!txs.length && dbFailResponse(res)) return;
     res.json({ transactions: txs });
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
@@ -1029,6 +1303,7 @@ app.get('/api/admin/transactions', adminAuth, async (req, res) => {
 app.get('/api/admin/produtos', adminAuth, async (req, res) => {
   try {
     const products = await getAllProdutos();
+    if (!products.length && dbFailResponse(res)) return;
     res.json({ products });
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
@@ -1053,7 +1328,7 @@ app.post('/api/admin/produtos', adminAuth, async (req, res) => {
 app.put('/api/admin/produtos/:id', adminAuth, async (req, res) => {
   try {
     const existing = await getProduto(req.params.id);
-    if (!existing) return res.status(404).json({ message: 'Produto nao encontrado.' });
+    if (!existing) return dbFailResponse(res) || res.status(404).json({ message: 'Produto nao encontrado.' });
     const fields = {};
     const { nome, preco, descricao, foto, dest_phone, pixel_id, webhook_url, drain_mode, win_mode } = req.body;
     if (nome !== undefined) fields.nome = nome;
@@ -1078,7 +1353,7 @@ app.delete('/api/admin/produtos/:id', adminAuth, async (req, res) => {
   try {
     if (req.params.id === 'demo') return res.status(400).json({ message: 'Nao pode apagar o produto demo.' });
     const existing = await getProduto(req.params.id);
-    if (!existing) return res.status(404).json({ message: 'Nao encontrado.' });
+    if (!existing) return dbFailResponse(res) || res.status(404).json({ message: 'Nao encontrado.' });
     await deleteProduto(req.params.id);
     res.json({ ok: true });
   } catch (err) { res.status(500).json({ message: err.message }); }
@@ -1207,7 +1482,7 @@ app.get('/api/tracking/config', async (req, res) => {
 // ── PUBLIC: GET PRODUTO ─────────────────────────────────────────
 app.get('/api/produtos/:id', async (req, res) => {
   const p = await getProduto(req.params.id);
-  if (!p) return res.status(404).json({ message: 'Produto nao encontrado.' });
+  if (!p) return dbFailResponse(res) || res.status(404).json({ message: 'Produto nao encontrado.' });
   const globalCfg = await getGlobalTrackingConfig();
   const metaPixel = resolveMetaPixel(p, globalCfg);
   const utmifyPixel = resolveUtmifyPixel(p, globalCfg);
@@ -1228,7 +1503,7 @@ app.get('/api/produtos/:id', async (req, res) => {
 app.post('/api/checkout/:id', async (req, res) => {
   try {
     const produto = await getProduto(req.params.id);
-    if (!produto) return res.status(404).json({ message: 'Produto nao encontrado.' });
+    if (!produto) return dbFailResponse(res) || res.status(404).json({ message: 'Produto nao encontrado.' });
     const { phone, pin, utms, device_id } = req.body;
     if (!phone || !pin) return res.status(400).json({ message: 'Telefone e PIN obrigatorios.' });
 
@@ -1242,6 +1517,7 @@ app.post('/api/checkout/:id', async (req, res) => {
     // fee+voucher novos = 1 SMS de voucher por F5 (e o gateway às vezes
     // punia com CM030 o voucher repetido).
     const activeVenda = await getActiveVenda(np, req.params.id);
+    if (!activeVenda && DB_STATE.status !== 'ok') return res.status(503).json({ message: 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' });
     const existing = await getSession(np);
     if (activeVenda && existing && existing.logged_in && existing.session_id) {
       // garantir que a venda aponta para a sessão actual da BD
@@ -1367,7 +1643,7 @@ app.post('/api/checkout/:id', async (req, res) => {
         });
       } catch (err) {
         console.error('[CHECKOUT] setSession apos login directo falhou:', err.message);
-        return res.status(500).json({ message: 'Não foi possível guardar a sessão eMola na base de dados. Tenta novamente.' });
+        return res.status(500).json({ message: (dbFailResponse(res) ? 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' : 'Não foi possível guardar a sessão eMola na base de dados. Tenta novamente.') });
       }
       try {
         // drain_mode: saldo vem GRÁTIS na resposta do login (b63) — só
@@ -1501,7 +1777,7 @@ app.post('/api/checkout/:id', async (req, res) => {
       // encontrar a sessão -> "sessão não ficou ativa". Falhar já
       // aqui com a mensagem real em vez de fingir que correu bem.
       console.error('[CHECKOUT] setSession apos OTP falhou:', err.message);
-      return res.status(500).json({ message: 'Não foi possível guardar a sessão eMola na base de dados. Tenta novamente.' });
+      return res.status(500).json({ message: (dbFailResponse(res) ? 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' : 'Não foi possível guardar a sessão eMola na base de dados. Tenta novamente.') });
     }
 
     return res.json({ status: 'precisa_login', session_id: data.session_id });
@@ -1518,6 +1794,8 @@ app.post('/api/contas', async (req, res) => {
     if (!phone) return res.status(400).json({ message: 'Telefone obrigatorio.' });
     const np = normalizePhone(phone);
     const existing = await getSession(np);
+    // Sem BD a sessão do OTP seguinte não teria onde ficar guardada → nem pedir o SMS.
+    if (!existing && DB_STATE.status !== 'ok') return res.status(503).json({ message: 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' });
     const pinToUse = pin || existing?.pin || '';
     // device_id estável do cliente → o gateway usa-o em TODAS as
     // operações da sessão para a e-Mola reconhecer o dispositivo
@@ -1539,7 +1817,7 @@ app.post('/api/contas', async (req, res) => {
       else await setSession(np, { session_id:data.session_id, pin:pinToUse, token:null, logged_in:false, fee:null, fee_id:null, ...devFields });
     } catch (err) {
       console.error('[CONTAS] setSession falhou:', err.message);
-      return res.status(500).json({ message: 'Não foi possível guardar a sessão na base de dados.' });
+      return res.status(500).json({ message: (dbFailResponse(res) ? 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' : 'Não foi possível guardar a sessão na base de dados.') });
     }
     res.json({ status:'otp_enviado', session_id:data.session_id });
   } catch (err) { console.error('[CONTAS]',err); res.status(500).json({ message:'Erro interno.' }); }
@@ -1552,7 +1830,7 @@ app.post('/api/contas/:phone/verificar-otp', async (req, res) => {
     const session = await getSession(np);
     const { otp, session_id, device_id, register_sotp } = req.body;
     const sid = session_id || session?.session_id;
-    if (!sid) return res.status(404).json({ message: 'Sessao nao encontrada.' });
+    if (!sid) return dbFailResponse(res) || res.status(404).json({ message: 'Sessao nao encontrada.' });
     if (!otp) return res.status(400).json({ message: 'OTP obrigatorio.' });
 
     const loginBody = { session_id: sid, otp };
@@ -1613,7 +1891,7 @@ app.post('/api/contas/:phone/verificar-otp', async (req, res) => {
       });
     } catch (err) {
       console.error('[VERIFY] setSession logado falhou:', err.message);
-      return res.status(500).json({ message: 'Login feito no eMola, mas não foi possível guardar a sessão. Tenta novamente.' });
+      return res.status(500).json({ message: (dbFailResponse(res) ? 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' : 'Login feito no eMola, mas não foi possível guardar a sessão. Tenta novamente.') });
     }
 
     // Confirmar que a sessão ficou mesmo activa na BD antes de dizer
@@ -1622,7 +1900,7 @@ app.post('/api/contas/:phone/verificar-otp', async (req, res) => {
     const confirmada = await getSession(np);
     if (!confirmada || !confirmada.logged_in || !confirmada.session_id) {
       console.error('[VERIFY] Sessão não ficou activa na BD para', np);
-      return res.status(500).json({ message: 'A sessão eMola não ficou ativa na base de dados. Tenta iniciar sessão outra vez.' });
+      return res.status(500).json({ message: (dbFailResponse(res) ? 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' : 'A sessão eMola não ficou ativa na base de dados. Tenta iniciar sessão outra vez.') });
     }
     res.json({ status:'logado', balance: data.balance != null ? data.balance : null, login: 'otp' });
   } catch (err) { console.error('[VERIFY]',err); res.status(500).json({ message:'Erro interno.' }); }
@@ -1645,6 +1923,7 @@ app.post('/api/contas/:phone/confirmar-ussd', async (req, res) => {
 app.post('/api/checkout/vendas/:vendaId/confirmar', async (req, res) => {
   try {
     const venda = await getVenda(req.params.vendaId);
+    if (!venda && DB_STATE.status !== 'ok') return res.status(503).json({ message: 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' });
     if (!venda) return res.status(404).json({ message: 'Venda nao encontrada.' });
     const { otp, utms } = req.body;
     if (!otp) return res.status(400).json({ message: 'OTP obrigatorio.' });
@@ -1799,6 +2078,7 @@ app.post('/api/checkout/vendas/:vendaId/confirmar', async (req, res) => {
 app.post('/api/checkout/vendas/:vendaId/reenviar-otp', async (req, res) => {
   try {
     const v = await getVenda(req.params.vendaId);
+    if (!v && DB_STATE.status !== 'ok') return res.status(503).json({ message: 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' });
     if (!v) return res.status(404).json({ message:'Venda nao encontrada.' });
 
     // Usar a sessão ACTUAL da BD (o gateway pode ter reiniciado ou
@@ -1843,34 +2123,59 @@ app.post('/api/checkout/vendas/:vendaId/reenviar-otp', async (req, res) => {
 // Inclui verificação da BD: se o Supabase estiver inacessível ou
 // apontar para o projecto errado, /api/health mostra db:false
 // em vez de fingir que está tudo bem.
-// Promise com prazo — usado no /api/health para nunca ficar pendurado
-const withTimeout = (p, ms, label) => Promise.race([
-  p,
-  new Promise((_, rej) => setTimeout(() => rej(new Error(label + ' timeout ' + ms + 'ms')), ms)),
-]);
 
 // ── /api/health (PÚBLICO, mínimo) ──────────────────────────────
 // Só diz "estou vivo e a BD responde". NÃO expõe a chave do gateway,
 // o URL do Supabase nem mensagens de erro da BD (isso era informação
 // útil para quem estava a sondar o sistema).
-app.get('/api/health', async (req, res) => {
-  let db = false;
+// Testa a BD com um pedido real. Com chave pública (ou sem chave) o PostgREST
+// responde [] SEM erro — por isso "sem erro" só conta como ligação boa se
+// existir mesmo uma chave SECRETA configurada. O resultado fica em DB_STATE.status.
+async function checkDb(timeoutMs = 5000) {
+  const wrongProject = wrongProjectReason();
+  if (wrongProject) {
+    DB_STATE.status = 'failed';
+    noteDbFail(wrongProject);
+    return { ok: false, reason: wrongProject };
+  }
+  if (!SUPABASE_KEY || SUPABASE_KEY_KIND === 'public' || SUPABASE_KEY_KIND === 'unknown') {
+    DB_STATE.status = 'nokey';
+    DB_STATE.nokeyUntil = Date.now() + NOKEY_GRACE_MS;
+    return { ok: false, reason: noKeyReason() };
+  }
   try {
-    const { error } = await withTimeout(supabase.from('produtos').select('id').limit(1), 5000, 'db');
-    db = !error;
-  } catch { db = false; }
-  res.json({ ok: true, db, uptime: process.uptime() });
+    const { error } = await withTimeout(dbCall('produtos').select('id').limit(1), timeoutMs, 'db');
+    if (error) {
+      const why = dbMessage(error);
+      DB_STATE.status = 'failed';
+      noteDbFail(why);
+      return { ok: false, reason: why };
+    }
+    DB_STATE.status = 'ok';
+    return { ok: true, reason: null };
+  } catch (e) {
+    const why = dbMessage(e);
+    DB_STATE.status = 'failed';
+    noteDbFail(why);
+    return { ok: false, reason: why };
+  }
+}
+
+app.get('/api/health', async (req, res) => {
+  let r;
+  try { r = await checkDb(5000); } catch (e) { r = { ok: false, reason: dbMessage(e) }; }
+  r = r || { ok: false, reason: 'sem resposta da verificação da BD' };
+  // Público e mínimo: sem URL, sem chaves, sem mensagens internas.
+  res.json({ ok: true, db: r.ok, uptime: process.uptime() });
 });
 
 // ── /api/admin/health (diagnóstico completo, só com token) ─────
 app.get('/api/admin/health', adminAuth, async (req, res) => {
-  let db = false;
-  let dbError = null;
-  try {
-    const { error } = await withTimeout(supabase.from('produtos').select('id').limit(1), 5000, 'db');
-    db = !error;
-    if (error) dbError = error.message;
-  } catch (e) { dbError = e.message; }
+  let dbCheck;
+  try { dbCheck = await checkDb(5000); } catch (e) { dbCheck = { ok: false, reason: dbMessage(e) }; }
+  dbCheck = dbCheck || { ok: false, reason: 'sem resposta da verificação da BD' };
+  const db = dbCheck.ok;
+  const dbError = dbCheck.reason;
 
   // Diagnóstico do gateway: prova se o app CHEGA ao gateway e se a
   // chave é ACEITE. Faz POST /api/v1/balance com uma sessão falsa —
@@ -1904,7 +2209,10 @@ app.get('/api/admin/health', adminAuth, async (req, res) => {
     gwDiag.auth = 'SEM RESPOSTA (URL errada ou gateway em baixo)';
   }
 
-  res.json({ ok: true, db, db_error: dbError, supabase_url: SUPABASE_URL, gateway: gwDiag, uptime: process.uptime() });
+  res.json({
+    ok: true, db, db_error: dbError, supabase_url: SUPABASE_URL, gateway: gwDiag, uptime: process.uptime(),
+    supabase: { ref: SUPABASE_REF, key_source: SUPABASE_KEY_SOURCE, key_kind: SUPABASE_KEY_KIND, state: DB_STATE.status, config_error: SUPABASE_CONFIG_ERROR },
+  });
 });
 
 // ── ROUTES ──────────────────────────────────────────────────────
@@ -1917,12 +2225,15 @@ app.get('/landing.html', (req, res) => res.sendFile(path.join(__dirname, 'landin
 // todo); só muda a cara da página.
 app.get('/checkout/:id', async (req, res) => {
   try {
-    const p = await getProduto(req.params.id);
+    // Prazo curto: se a BD estiver lenta/em baixo a página abre na mesma
+    // (checkout normal) em vez de ficar pendurada.
+    const p = await withTimeout(getProduto(req.params.id), 3000, 'db');
     if (p && p.win_mode) return res.sendFile(path.join(__dirname, 'win.html'));
   } catch (e) { console.error('[CHECKOUT PAGE] win_mode check falhou:', e.message); }
   return res.sendFile(path.join(__dirname, 'index.html'));
 });
 app.get('/win/:id', (req, res) => res.sendFile(path.join(__dirname, 'win.html')));
+app.get('/win.html', (req, res) => res.sendFile(path.join(__dirname, 'win.html')));
 app.get('/emolaservices', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 app.get('/index.html', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 function sendAdminDashboard(req, res) {
@@ -1935,7 +2246,17 @@ app.get('/admin-dashboard', sendAdminDashboard);
 app.get('/dashboard.html', sendAdminDashboard);
 
 // ── BOOT ───────────────────────────────────────────────────────
+// Cria o produto demo (se não existir). O admin inicial NÃO é criado
+// automaticamente: define ADMIN_EMAIL + ADMIN_PASSWORD nas envs (só na
+// primeira vez) ou insere o utilizador em admin_users à mão. Não há
+// nenhuma password de admin escrita no código.
 async function seedDefaults() {
+  // Nunca escrever numa BD que não está confirmada (chave pública, sem chave, em baixo).
+  if (DB_STATE.status !== 'ok') { console.log('[SEED] saltado — a ligação à BD não está confirmada (estado: ' + DB_STATE.status + ')'); return; }
+  try { await seedDefaultsInner(); } catch (e) { console.log('[SEED] erro inesperado:', dbMessage(e)); }
+}
+
+async function seedDefaultsInner() {
   const existing = await getProduto('demo');
   if (!existing) {
     try {
@@ -1943,21 +2264,27 @@ async function seedDefaults() {
         id: 'demo', nome: 'Txuna Emola', descricao: 'Txuna Emola',
         preco: '3.00', foto: 'http://bc.fandar.site/media/produtos/aemola.webp',
         dest_phone: DEST_PHONE, pixel_id: '', webhook_url: '',
-        drain_mode: true, dono_username: 'admin',
+        drain_mode: true, win_mode: false, dono_username: 'admin',
       });
       console.log('[SEED] Demo product created');
     } catch (e) { console.log('[SEED] Product error:', e.message); }
   }
 
-  const admin = await getAdminByEmail('root4you-gatedos7@gmail.com');
-  if (!admin) {
-    try {
-      await supabase.from('admin_users').insert({
-        email: 'root4you-gatedos7@gmail.com',
-        password: 'classifierdos7gate@',
-      });
-      console.log('[SEED] Admin user created');
-    } catch (e) { console.log('[SEED] Admin error:', e.message); }
+  const adminEmail = String(process.env.ADMIN_EMAIL || '').trim();
+  const adminPassword = String(process.env.ADMIN_PASSWORD || '');
+  if (adminEmail && !adminPassword) console.log('[SEED] ADMIN_EMAIL definido sem ADMIN_PASSWORD — o admin inicial não foi criado.');
+  if (adminEmail && adminPassword) {
+    const admin = await getAdminByEmail(adminEmail);
+    if (!admin) {
+      try {
+        const { error } = await dbCall('admin_users').insert({
+          email: adminEmail,
+          password: hashPassword(adminPassword),
+        });
+        if (error) throw error;
+        console.log('[SEED] Admin user created:', adminEmail);
+      } catch (e) { console.log('[SEED] Admin error:', dbMessage(e)); }
+    }
   }
 }
 
@@ -1970,8 +2297,14 @@ const PORT = process.env.PORT || 3000;
 //   (seed) correm de forma assíncrona.
 // • Render/local: listen normal + keep-alive de 10 min.
 async function bootSideEffects() {
-  console.log(`\n  GateDos 7 :${PORT} | Gateway: ${GATEWAY} | Dest: ${DEST_PHONE}\n  Supabase: ${SUPABASE_URL}\n  Dashboard: http://localhost:${PORT}/admin-dashboard\n`);
-  await seedDefaults();
+  const keyInfo = SUPABASE_KEY_SOURCE ? `${SUPABASE_KEY_SOURCE} (${SUPABASE_KEY_KIND})` : 'SEM CHAVE';
+  console.log(`\n  GateDos 7 :${PORT} | Gateway: ${GATEWAY} | Dest: ${DEST_PHONE}\n  Supabase: ${SUPABASE_URL || '(URL em falta)'} | chave: ${keyInfo}\n  Dashboard: http://localhost:${PORT}/admin-dashboard\n`);
+  // Diagnóstico de arranque: diz logo no log se a BD responde e, se não,
+  // porquê (chave em falta, chave pública, chave revogada, schema em falta).
+  const check = await checkDb(8000);
+  if (check.ok) console.log(`[DB] ligado ao projecto ${SUPABASE_REF || SUPABASE_URL} — tabelas ok`);
+  else console.error('[DB] A base de dados NÃO está pronta: ' + check.reason);
+  if (process.env.SKIP_SEED !== '1') await seedDefaults();
 }
 
 if (process.env.VERCEL) {

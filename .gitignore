@@ -1,0 +1,10 @@
+# Dependências e segredos — nunca para o git
+node_modules/
+.env
+.env.*
+!.env.example
+
+# Logs e lixo local
+*.log
+npm-debug.log*
+.DS_Store
