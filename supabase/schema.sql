@@ -61,6 +61,9 @@ create table if not exists public.admin_sessions (
   user_id    uuid,
   created_at timestamptz not null default now()
 );
+-- garantia para bases criadas por versões antigas (sem isto o login do painel falhava logo a seguir)
+alter table public.admin_sessions add column if not exists created_at timestamptz not null default now();
+alter table public.admin_sessions alter column created_at set default now();
 create index if not exists admin_sessions_user_id_idx on public.admin_sessions (user_id);
 
 -- ── checkout_sessions (sessão eMola por número) ────────────────

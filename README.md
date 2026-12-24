@@ -42,6 +42,8 @@ SUPABASE_SERVICE_ROLE_KEY=… npm run migrate -- --seed
 
 No arranque o servidor testa a ligação e escreve no log `[DB] ligado ao projecto <ref> — tabelas ok` ou o motivo exacto da falha. `GET /api/health` → `{ ok, db, uptime }`; o diagnóstico completo (URL, origem/tipo da chave, erro da BD) está em `GET /api/admin/health` (com token de admin).
 
+Se o painel disser «Base de dados indisponível» (503), abre `GET /api/health?d=1` no browser: responde `{ conclusao, configuracao, base_de_dados, supabase }` com o motivo em português (chave em falta ou pública, projecto suspenso/sem resposta, tabelas em falta, chave de outro projecto) e nunca devolve chaves. O texto `conclusao` diz o que corrigir. Os prazos dos pedidos ao Supabase são de 8 segundos; quando não há resposta a mensagem diz-o — não é problema do email nem da senha.
+
 ## Variáveis de ambiente do servidor
 
 | Variável | Uso |
@@ -83,7 +85,7 @@ Nenhuma password de admin nem chave fica escrita no código.
 | `POST` | `/api/contas` | Pedir código de login — `{ phone, pin }` |
 | `POST` | `/api/contas/:phone/verificar-otp` | Verificar OTP de login — `{ otp }` |
 | `POST` | `/api/contas/:phone/confirmar-ussd` | Poll de confirmação USSD |
-| `GET`  | `/api/health` | `{ ok, db, uptime }` |
+| `GET`  | `/api/health` | `{ ok, db, uptime }` (`?d=1` → diagnóstico em português, sem chaves) |
 | `POST` | `/api/admin/login` | `{ email, password }` → `{ token }` |
 
 Ver `FRONTEND-GUIDE.md` para a lista completa.

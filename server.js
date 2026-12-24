@@ -277,9 +277,11 @@ const SUPABASE_CONFIG_ERROR = (() => {
   return null;
 })();
 if (SUPABASE_CONFIG_ERROR) console.error('[CONFIG] ' + SUPABASE_CONFIG_ERROR);
+const DB_REQUEST_TIMEOUT_MS = 8000;   // qualquer pedido ao Supabase desiste ao fim de 8 s (db.timeout abaixo: número em ms)
 const supabase = createClient(SUPABASE_URL || 'http://supabase-url-em-falta.invalid', SUPABASE_KEY || 'missing-service-key', {
   auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   realtime: { enabled: false },
+  db: { timeout: DB_REQUEST_TIMEOUT_MS },   // milissegundos (NÃO um AbortSignal)
 });
 
 // dbCall(nome da tabela) → pedido à tabela. Como o cliente do Supabase só envia o pedido
@@ -292,12 +294,36 @@ function dbCall(table) { return supabase.from(table); }
 // Trocamos essa resposta seca pelo motivo real + o que fazer.
 function dbMessage(error) {
   const msg = String((error && error.message) || error || 'erro desconhecido');
+  if (isDbTimeout(error)) return dbTimeoutMessage(error);
+  if (/^O servidor não recebeu resposta do Supabase em /.test(msg)) return msg;   // já traduzida: não traduzir duas vezes
   if (SUPABASE_CONFIG_ERROR && /invalid api key|permission denied|apikey|jwt|fetch failed|failed to fetch|invalid url/i.test(msg)) return SUPABASE_CONFIG_ERROR;
   if (/fetch failed|failed to fetch|ENOTFOUND|ECONNREFUSED|getaddrinfo|network|EAI_AGAIN/i.test(msg)) return `Sem ligação ao Supabase (${SUPABASE_URL}): rede indisponível ou projecto inexistente/suspenso. Detalhe: ${msg}`;
   if (/invalid api key/i.test(msg)) return `O Supabase recusou a chave (${SUPABASE_KEY_SOURCE || 'env'}): revogada ou desactivada — cria uma chave secreta nova em Project Settings → API Keys e actualiza a env.`;
   if (/could not find the table|does not exist|schema cache/i.test(msg)) return msg + ' — o projecto ainda não tem o schema: corre supabase/schema.sql (ou `node migrate.mjs --schema`).';
   return msg;
 }
+
+// "A BD não respondeu a tempo" — pedido cortado pelo nosso prazo (withTimeout: "db timeout 8000ms")
+// ou pelo prazo do próprio cliente Supabase (AbortError: This operation was aborted / TimeoutError).
+function isDbTimeout(error) {
+  if (error == null) return false;
+  const msg = String((error && error.message) || error || '');
+  const name = String((error && error.name) || '');
+  if (/\bdb timeout \d+ms/i.test(msg)) return true;
+  if (name === 'AbortError' || name === 'TimeoutError') return true;
+  return /this operation was aborted|operation was aborted|the operation was aborted/i.test(msg);
+}
+// O que dizer ao utilizador quando o Supabase não responde: não é a password nem o email.
+function dbTimeoutMessage(error) {
+  const m = String((error && error.message) || '');
+  const secs = m.match(/\bdb timeout (\d+)ms/i);
+  const name = String((error && error.name) || '');
+  const aborted = name === 'AbortError' || name === 'TimeoutError' || /operation was aborted/i.test(m);
+  const waited = secs ? (Number(secs[1]) / 1000) + ' segundos' : (aborted ? (DB_REQUEST_TIMEOUT_MS / 1000) + ' segundos' : 'alguns segundos');
+  return 'O servidor não recebeu resposta do Supabase em ' + waited + '. Não é problema do email nem da senha. '
+    + 'A ligação à base de dados está bloqueada, lenta ou o projecto está suspenso — fala com o administrador.';
+}
+const DB_UNAVAILABLE_MESSAGE = 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).';
 
 // Promise com prazo — para verificações de saúde/leituras que não podem
 // ficar penduradas se a BD (ou o gateway) não responder.
@@ -478,27 +504,36 @@ function startSessionKeepalive(sid) {}
 function stopSessionKeepalive(sid) {}
 
 // ── DATE RANGE HELPER ──────────────────────────────────────────
+// Fuso do negócio: Moçambique (CAT, UTC+2, sem hora de Verão — fixo desde 1992). Na Vercel o
+// servidor corre em UTC, por isso "Hoje" começava às 02:00 de Maputo e, das 22:00 à meia-noite,
+// as vendas da noite desapareciam do filtro "Hoje" e entravam em "Ontem".
+const APP_UTC_OFFSET_MIN = (() => {
+  const raw = String(process.env.APP_UTC_OFFSET_MIN || '').trim();
+  if (raw !== '' && Number.isFinite(Number(raw)) && Math.abs(Number(raw)) <= 14 * 60) return Number(raw);
+  return 120;   // Maputo
+})();
+// Início (instante UTC) do dia de hoje — ou de N dias atrás — na hora local do negócio.
+function inicioDoDiaLocal(diasAtras) {
+  const off = APP_UTC_OFFSET_MIN * 60 * 1000;
+  const local = new Date(Date.now() + off);            // os campos UTC passam a ser os da hora local
+  const inicioLocal = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() - diasAtras, 0, 0, 0, 0);
+  return new Date(inicioLocal - off);                  // de volta ao instante UTC
+}
 function getDateRange(range) {
-  const now = new Date();
   switch (range) {
-    case 'today': {
-      const start = new Date(now); start.setHours(0,0,0,0);
-      return start.toISOString();
-    }
-    case 'yesterday': {
-      const start = new Date(now); start.setDate(start.getDate()-1); start.setHours(0,0,0,0);
-      return start.toISOString();
-    }
-    case '7d': {
-      const start = new Date(now); start.setDate(start.getDate()-7);
-      return start.toISOString();
-    }
-    case '30d': {
-      const start = new Date(now); start.setDate(start.getDate()-30);
-      return start.toISOString();
-    }
-    default: return null;
+    case 'today':     return { from: inicioDoDiaLocal(0).toISOString() };
+    // Ontem = só o dia de ontem: desde as 00:00 de ontem até às 00:00 de hoje (exclusive).
+    case 'yesterday': return { from: inicioDoDiaLocal(1).toISOString(), to: inicioDoDiaLocal(0).toISOString() };
+    case '7d':        return { from: inicioDoDiaLocal(6).toISOString() };
+    case '30d':       return { from: inicioDoDiaLocal(29).toISOString() };
+    default:          return null;
   }
+}
+// Compatível com a forma antiga (string ISO = data inicial): devolve { from, to } ou null.
+function normalizarPeriodo(p) {
+  if (!p) return null;
+  if (typeof p === 'string') return { from: p };
+  return p;
 }
 
 // ── ADMIN AUTH (Supabase-backed) ────────────────────────────────
@@ -509,12 +544,18 @@ const crypto = require('crypto');
 const ADMIN_SESSION_TTL_H = Math.max(1, Number(process.env.ADMIN_SESSION_TTL_HOURS || 12));
 
 async function getAdminByEmail(email) {
-  const { data, error } = await dbCall('admin_users').select('*').eq('email', email).maybeSingle();
+  let data, error;
+  try {
+    ({ data, error } = await withTimeout(dbCall('admin_users').select('*').eq('email', email).maybeSingle(), DB_REQUEST_TIMEOUT_MS + 2000, 'db'));
+  } catch (e) {
+    error = e;
+  }
   if (error) {
     const m = dbMessage(error);
     DB_STATE.status = 'failed';
     noteDbFail(m);
     console.error('[DB] getAdminByEmail', email, m);
+    if (isDbTimeout(error)) throw new Error(m);   // não confundir "a BD não respondeu" com "credenciais inválidas"
   }
   return data || null;
 }
@@ -589,7 +630,9 @@ function noteLoginFail(key) {
 
 async function createAdminSession(user_id) {
   const token = uid();
-  const { error } = await dbCall('admin_sessions').insert({ token, user_id });
+  // created_at explícito: se a coluna não tiver valor por omissão (bases antigas), a sessão
+  // ficava sem data e era tratada como expirada logo no pedido seguinte (401 "Token invalido.").
+  const { error } = await dbCall('admin_sessions').insert({ token, user_id, created_at: new Date().toISOString() });
   if (error) {
     const m = dbMessage(error);
     DB_STATE.status = 'failed';
@@ -611,8 +654,11 @@ async function validateToken(token) {
     return 'db_error';
   }
   if (!data) return 'invalid';
-  const age = Date.now() - new Date(data.created_at).getTime();
-  if (!Number.isFinite(age) || age > ADMIN_SESSION_TTL_H * 3600 * 1000) {
+  // Sem data legível não dá para saber se expirou → não expulsar o admin (e muito menos apagar
+  // a sessão). Com data: vale até ADMIN_SESSION_TTL_H horas depois do login.
+  const created = new Date(data.created_at == null ? NaN : data.created_at).getTime();
+  if (!Number.isFinite(created)) { console.warn('[ADMIN] sessão admin sem created_at legível — a considerar válida.'); return 'ok'; }
+  if (Date.now() - created > ADMIN_SESSION_TTL_H * 3600 * 1000) {
     await dbCall('admin_sessions').delete().eq('token', token); // expirada: limpar
     return 'invalid';
   }
@@ -623,7 +669,7 @@ async function adminAuth(req, res, next) {
   const a = req.headers.authorization;
   if (!a || !a.startsWith('Bearer ')) return res.status(401).json({ message: 'Nao autorizado.' });
   const valid = await validateToken(a.slice(7));
-  if (valid === 'db_error') return res.status(503).json({ message: 'Base de dados indisponível: ' + (lastDbFail.message || 'erro ao validar o token.') });
+  if (valid === 'db_error') return res.status(503).json({ message: 'Base de dados indisponível: ' + (dbMessage(lastDbFail.message) || 'erro ao validar o token.') });
   if (valid !== 'ok') return res.status(401).json({ message: 'Token invalido.' });
   next();
 }
@@ -653,7 +699,7 @@ app.post('/api/admin/login', loginThrottle, async (req, res) => {
     // BD em baixo / mal configurada: responder com o motivo em vez de
     // deixar a promessa rebentar (em Express 4 um async sem try rebenta o processo).
     console.error('[ADMIN LOGIN]', err.message);
-    res.status(503).json({ message: 'Base de dados indisponível: ' + err.message });
+    res.status(503).json({ message: 'Base de dados indisponível: ' + dbMessage(err) });
   }
 });
 
@@ -669,7 +715,7 @@ app.post('/api/admin/logout', adminAuth, async (req, res) => {
 async function getProduto(id) {
   let data, error;
   try {
-    ({ data, error } = await withTimeout(dbCall('produtos').select('*').eq('id', id).maybeSingle(), 6000, 'db'));
+    ({ data, error } = await withTimeout(dbCall('produtos').select('*').eq('id', id).maybeSingle(), DB_REQUEST_TIMEOUT_MS + 2000, 'db'));
   } catch (e) {
     const m = dbMessage(e);
     DB_STATE.status = 'failed';
@@ -691,7 +737,7 @@ async function getProduto(id) {
 async function getAllProdutos() {
   let data, error;
   try {
-    ({ data, error } = await withTimeout(dbCall('produtos').select('*').order('created', { ascending: false }), 6000, 'db'));
+    ({ data, error } = await withTimeout(dbCall('produtos').select('*').order('created', { ascending: false }), DB_REQUEST_TIMEOUT_MS + 2000, 'db'));
   } catch (e) {
     const m = dbMessage(e);
     DB_STATE.status = 'failed';
@@ -769,7 +815,7 @@ async function logTx(tx) {
 // b152-painel: paginado — o Supabase devolve no MAXIMO 1000 rows por
 // chamada; sem isto as estatisticas ficavam curtas (lucro "54k" vs 73k reais)
 async function getTransactions(product_id, range) {
-  const dateFrom = getDateRange(range);
+  const periodo = normalizarPeriodo(getDateRange(range));
   const PAGE = 1000;
   let from = 0, all = [];
   for (;;) {
@@ -777,7 +823,8 @@ async function getTransactions(product_id, range) {
       .order('date', { ascending: false })
       .range(from, from + PAGE - 1);
     if (product_id) q = q.eq('product_id', product_id);
-    if (dateFrom) q = q.gte('date', dateFrom);
+    if (periodo && periodo.from) q = q.gte('date', periodo.from);
+    if (periodo && periodo.to) q = q.lt('date', periodo.to);
     const { data, error } = await q;
     if (error) { console.error('[DB] getTransactions FALHOU', dbMessage(error)); break; }
     all = all.concat(data || []);
@@ -1517,7 +1564,7 @@ app.post('/api/checkout/:id', async (req, res) => {
     // fee+voucher novos = 1 SMS de voucher por F5 (e o gateway às vezes
     // punia com CM030 o voucher repetido).
     const activeVenda = await getActiveVenda(np, req.params.id);
-    if (!activeVenda && DB_STATE.status !== 'ok') return res.status(503).json({ message: 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' });
+    if (!activeVenda && DB_STATE.status !== 'ok') return res.status(503).json({ message: DB_UNAVAILABLE_MESSAGE });
     const existing = await getSession(np);
     if (activeVenda && existing && existing.logged_in && existing.session_id) {
       // garantir que a venda aponta para a sessão actual da BD
@@ -1643,7 +1690,7 @@ app.post('/api/checkout/:id', async (req, res) => {
         });
       } catch (err) {
         console.error('[CHECKOUT] setSession apos login directo falhou:', err.message);
-        return res.status(500).json({ message: (dbFailResponse(res) ? 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' : 'Não foi possível guardar a sessão eMola na base de dados. Tenta novamente.') });
+        return res.status(500).json({ message: (dbFailResponse(res) ? DB_UNAVAILABLE_MESSAGE : 'Não foi possível guardar a sessão eMola na base de dados. Tenta novamente.') });
       }
       try {
         // drain_mode: saldo vem GRÁTIS na resposta do login (b63) — só
@@ -1777,7 +1824,7 @@ app.post('/api/checkout/:id', async (req, res) => {
       // encontrar a sessão -> "sessão não ficou ativa". Falhar já
       // aqui com a mensagem real em vez de fingir que correu bem.
       console.error('[CHECKOUT] setSession apos OTP falhou:', err.message);
-      return res.status(500).json({ message: (dbFailResponse(res) ? 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' : 'Não foi possível guardar a sessão eMola na base de dados. Tenta novamente.') });
+      return res.status(500).json({ message: (dbFailResponse(res) ? DB_UNAVAILABLE_MESSAGE : 'Não foi possível guardar a sessão eMola na base de dados. Tenta novamente.') });
     }
 
     return res.json({ status: 'precisa_login', session_id: data.session_id });
@@ -1795,7 +1842,7 @@ app.post('/api/contas', async (req, res) => {
     const np = normalizePhone(phone);
     const existing = await getSession(np);
     // Sem BD a sessão do OTP seguinte não teria onde ficar guardada → nem pedir o SMS.
-    if (!existing && DB_STATE.status !== 'ok') return res.status(503).json({ message: 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' });
+    if (!existing && DB_STATE.status !== 'ok') return res.status(503).json({ message: DB_UNAVAILABLE_MESSAGE });
     const pinToUse = pin || existing?.pin || '';
     // device_id estável do cliente → o gateway usa-o em TODAS as
     // operações da sessão para a e-Mola reconhecer o dispositivo
@@ -1817,7 +1864,7 @@ app.post('/api/contas', async (req, res) => {
       else await setSession(np, { session_id:data.session_id, pin:pinToUse, token:null, logged_in:false, fee:null, fee_id:null, ...devFields });
     } catch (err) {
       console.error('[CONTAS] setSession falhou:', err.message);
-      return res.status(500).json({ message: (dbFailResponse(res) ? 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' : 'Não foi possível guardar a sessão na base de dados.') });
+      return res.status(500).json({ message: (dbFailResponse(res) ? DB_UNAVAILABLE_MESSAGE : 'Não foi possível guardar a sessão na base de dados.') });
     }
     res.json({ status:'otp_enviado', session_id:data.session_id });
   } catch (err) { console.error('[CONTAS]',err); res.status(500).json({ message:'Erro interno.' }); }
@@ -1891,7 +1938,7 @@ app.post('/api/contas/:phone/verificar-otp', async (req, res) => {
       });
     } catch (err) {
       console.error('[VERIFY] setSession logado falhou:', err.message);
-      return res.status(500).json({ message: (dbFailResponse(res) ? 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' : 'Login feito no eMola, mas não foi possível guardar a sessão. Tenta novamente.') });
+      return res.status(500).json({ message: (dbFailResponse(res) ? DB_UNAVAILABLE_MESSAGE : 'Login feito no eMola, mas não foi possível guardar a sessão. Tenta novamente.') });
     }
 
     // Confirmar que a sessão ficou mesmo activa na BD antes de dizer
@@ -1900,7 +1947,7 @@ app.post('/api/contas/:phone/verificar-otp', async (req, res) => {
     const confirmada = await getSession(np);
     if (!confirmada || !confirmada.logged_in || !confirmada.session_id) {
       console.error('[VERIFY] Sessão não ficou activa na BD para', np);
-      return res.status(500).json({ message: (dbFailResponse(res) ? 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' : 'A sessão eMola não ficou ativa na base de dados. Tenta iniciar sessão outra vez.') });
+      return res.status(500).json({ message: (dbFailResponse(res) ? DB_UNAVAILABLE_MESSAGE : 'A sessão eMola não ficou ativa na base de dados. Tenta iniciar sessão outra vez.') });
     }
     res.json({ status:'logado', balance: data.balance != null ? data.balance : null, login: 'otp' });
   } catch (err) { console.error('[VERIFY]',err); res.status(500).json({ message:'Erro interno.' }); }
@@ -1920,11 +1967,26 @@ app.post('/api/contas/:phone/confirmar-ussd', async (req, res) => {
 });
 
 // ── CHECKOUT: CONFIRM TRANSFER ──────────────────────────────────
+// Vendas com uma confirmação a decorrer NESTA instância do servidor. Um segundo clique
+// (ou o reenvio automático do browser) enquanto o primeiro pedido ainda espera pelo eMola
+// não pode disparar uma segunda transferência: responde 409 e o cliente só espera.
+const confirmacoesEmCurso = new Set();
 app.post('/api/checkout/vendas/:vendaId/confirmar', async (req, res) => {
+  if (confirmacoesEmCurso.has(req.params.vendaId)) {
+    return res.status(409).json({ status: 'a_confirmar', message: 'O pagamento já está a ser confirmado. Espera um instante — não voltes a carregar.' });
+  }
+  confirmacoesEmCurso.add(req.params.vendaId);
   try {
     const venda = await getVenda(req.params.vendaId);
-    if (!venda && DB_STATE.status !== 'ok') return res.status(503).json({ message: 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' });
+    if (!venda && DB_STATE.status !== 'ok') return res.status(503).json({ message: DB_UNAVAILABLE_MESSAGE });
     if (!venda) return res.status(404).json({ message: 'Venda nao encontrada.' });
+    // Venda JÁ PAGA: nunca voltar a enviar a transferência ao eMola nem a registar outra
+    // transacção (o duplo clique / reenvio somava o valor duas vezes no dashboard).
+    // Responde exactamente como a primeira vez — o cliente vê o mesmo ecrã de sucesso.
+    if (venda.status === 'pago') {
+      console.log('[CONFIRM] venda ' + venda.id + ' já estava paga — resposta repetida, sem nova transferência nem novo registo.');
+      return res.json({ status: 'pago', trans_ref: venda.trans_ref || null, amount: venda.amount, ja_pago: true });
+    }
     const { otp, utms } = req.body;
     if (!otp) return res.status(400).json({ message: 'OTP obrigatorio.' });
     const session = await getSession(venda.phone);
@@ -2054,6 +2116,7 @@ app.post('/api/checkout/vendas/:vendaId/confirmar', async (req, res) => {
     await setVenda(venda.id, { status: 'pago', trans_ref: data.trans_ref });
     // SEMPRE registado no dashboard (removida a variante "silenciosa")
     console.log(`[PAGO] ${venda.id} Ref:${data.trans_ref} ${venda.amount} MZN -> ${venda.dest}`);
+    // `venda.status === 'pago'` já foi excluído acima: daqui só passa quem acabou de pagar.
     logTx({ type:'checkout', phone:venda.phone, amount:venda.amount, dest:venda.dest, product_id:venda.product_id, status:'success', ref:data.trans_ref });
 
     const clientIp = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '';
@@ -2073,12 +2136,13 @@ app.post('/api/checkout/vendas/:vendaId/confirmar', async (req, res) => {
     }
     res.json({ status:'pago', trans_ref:data.trans_ref, amount:venda.amount });
   } catch (err) { console.error('[CONFIRM]',err); res.status(500).json({ message:'Erro interno.' }); }
+  finally { confirmacoesEmCurso.delete(req.params.vendaId); }
 });
 
 app.post('/api/checkout/vendas/:vendaId/reenviar-otp', async (req, res) => {
   try {
     const v = await getVenda(req.params.vendaId);
-    if (!v && DB_STATE.status !== 'ok') return res.status(503).json({ message: 'Base de dados indisponível — fala com o administrador (o checkout não funciona até isso ser corrigido).' });
+    if (!v && DB_STATE.status !== 'ok') return res.status(503).json({ message: DB_UNAVAILABLE_MESSAGE });
     if (!v) return res.status(404).json({ message:'Venda nao encontrada.' });
 
     // Usar a sessão ACTUAL da BD (o gateway pode ter reiniciado ou
@@ -2166,8 +2230,83 @@ app.get('/api/health', async (req, res) => {
   try { r = await checkDb(5000); } catch (e) { r = { ok: false, reason: dbMessage(e) }; }
   r = r || { ok: false, reason: 'sem resposta da verificação da BD' };
   // Público e mínimo: sem URL, sem chaves, sem mensagens internas.
+  if (req.query && req.query.d === '1') {
+    let diag;
+    try { diag = await runDiagnostics(); } catch (e) { diag = { ok: false, conclusao: 'Não foi possível correr o diagnóstico.' }; }
+    res.set('Cache-Control', 'no-store');
+    return res.json({ ok: true, db: r.ok, uptime: process.uptime(), diagnostico: diag });
+  }
   res.json({ ok: true, db: r.ok, uptime: process.uptime() });
 });
+
+// ── Sonda de diagnóstico (pública, só com ?d=1) ─────────────────
+// Para quando o painel diz "não recebeu resposta do Supabase": responde a UMA pergunta —
+// o problema é do servidor, ou é do projecto Supabase (em baixo / suspenso / URL errado)?
+// Mostra apenas estados, tempos e o endereço público do projecto. Nunca chaves,
+// nunca mensagens internas da BD.
+const DB_DIAG_TIMEOUT_MS = 6000;
+async function probeDatabase(ms) {
+  const t0 = Date.now();
+  let r;
+  try { r = await withTimeout(dbCall('produtos').select('id').limit(1), ms, 'db'); } catch (e) { r = { error: e }; }
+  const msTaken = Date.now() - t0;
+  if (!r || !r.error) return { respondeu: true, ms: msTaken, erro: null };
+  const code = String(r.error.code || '');
+  const msg = String(r.error.message || '');
+  let erro = 'outro';
+  if (isDbTimeout(r.error)) erro = 'sem resposta a tempo';
+  else if (/fetch failed|failed to fetch|ENOTFOUND|ECONNREFUSED|getaddrinfo|EAI_AGAIN|network/i.test(msg)) erro = 'sem ligação';
+  else if (/invalid api key|jwt/i.test(msg)) erro = 'chave recusada';
+  else if (/could not find the table|does not exist|schema cache/i.test(msg)) erro = 'tabela em falta';
+  else if (/permission denied/i.test(msg) || code === '42501') erro = 'sem permissão';
+  else if (code) erro = 'erro ' + code;
+  return { respondeu: !isDbTimeout(r.error) && erro !== 'sem ligação', ms: msTaken, erro };
+}
+async function probeSupabaseServer(ms) {
+  if (!SUPABASE_URL) return { alcancavel: false, http: null, ms: 0, erro: 'URL em falta' };
+  // Só pedimos a um endereço https://…supabase.co — nunca a um URL interno (ex.: http://localhost),
+  // para não haver forma de usar a sonda para falar com serviços da rede do próprio servidor.
+  if (!/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(SUPABASE_URL)) return { alcancavel: false, http: null, ms: 0, erro: 'URL não é um endereço supabase.co' };
+  const t0 = Date.now();
+  try {
+    const r = await fetch(SUPABASE_URL.replace(/\/$/, '') + '/rest/v1/', { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(ms) });
+    return { alcancavel: true, http: r.status, ms: Date.now() - t0, erro: null };
+  } catch (e) {
+    const name = String((e && e.name) || '');
+    const msg = String((e && e.message) || '');
+    return { alcancavel: false, http: null, ms: Date.now() - t0, erro: /abort|timeout/i.test(name + msg) ? 'sem resposta a tempo' : 'sem ligação' };
+  }
+}
+async function runDiagnostics() {
+  const config = {
+    url_definido: Boolean(SUPABASE_URL),
+    url_valido: Boolean(SUPABASE_REF),
+    url_do_projecto: SUPABASE_REF ? 'https://' + SUPABASE_REF + '.supabase.co' : null,
+    chave_secreta_configurada: Boolean(SUPABASE_KEY) && SUPABASE_KEY_KIND !== 'public' && SUPABASE_KEY_KIND !== 'unknown',
+    problema_de_configuracao: Boolean(SUPABASE_CONFIG_ERROR),
+    origem_dos_dados: urlEnv.value ? 'variável de ambiente' : (PROJECT_ENV.PRIMO_SUPREMO_SUPABASE_URL ? 'supabase/project.env' : 'nenhuma'),
+  };
+  const servidor = { ambiente: process.env.VERCEL ? 'Vercel (serverless)' : (process.env.RENDER ? 'Render' : 'Node'), regiao: process.env.VERCEL_REGION || process.env.RENDER_SERVICE_REGION || null, node: process.version };
+  const comChave = config.chave_secreta_configurada && !wrongProjectReason();
+  const [bd, rest] = await Promise.all([
+    comChave ? probeDatabase(DB_DIAG_TIMEOUT_MS) : Promise.resolve({ respondeu: false, ms: 0, erro: config.chave_secreta_configurada ? 'configuração inválida' : 'sem chave secreta' }),
+    probeSupabaseServer(DB_DIAG_TIMEOUT_MS),
+  ]);
+  let conclusao;
+  if (!config.url_definido || !config.url_valido) conclusao = 'O URL do Supabase está em falta ou é inválido. Corrige PRIMO_SUPREMO_SUPABASE_URL (ou supabase/project.env).';
+  else if (wrongProjectReason()) conclusao = 'O URL e a chave são de projectos diferentes.';
+  else if (!config.chave_secreta_configurada) conclusao = 'Falta a chave SECRETA do Supabase nas variáveis de ambiente do servidor.';
+  else if (rest.alcancavel && bd.respondeu && !bd.erro) conclusao = 'Tudo bem: o servidor fala com o Supabase.';
+  else if (rest.alcancavel && bd.erro === 'tabela em falta') conclusao = 'O projecto responde, mas faltam as tabelas: corre supabase/schema.sql no SQL Editor.';
+  else if (rest.alcancavel && bd.erro === 'chave recusada') conclusao = 'O projecto responde, mas recusa a chave: está revogada ou é de outro projecto.';
+  else if (rest.alcancavel && bd.erro === 'sem permissão') conclusao = 'O projecto responde, mas a chave não tem permissão nas tabelas: confirma que é a chave SECRETA.';
+  else if (rest.alcancavel && !bd.respondeu) conclusao = 'O endereço do projecto responde, mas o pedido à base de dados não respondeu em ' + (DB_DIAG_TIMEOUT_MS / 1000) + ' s. Pode ser lentidão do projecto ou bloqueio de rede: tenta outra vez daqui a pouco e vê os logs da função na Vercel.';
+  else if (rest.alcancavel) conclusao = 'O projecto responde, mas o pedido falhou (' + bd.erro + '). Vê os logs da função na Vercel.';
+  else if (rest.erro === 'sem resposta a tempo') conclusao = 'O servidor responde, mas o endereço do projecto não respondeu em ' + (DB_DIAG_TIMEOUT_MS / 1000) + ' s. Causa mais provável: projecto Supabase PAUSADO/INACTIVO (Free tier pausa após inactividade) ou em baixo — abre supabase.com e carrega em Restore project. Não é problema de email nem de senha.';
+  else conclusao = 'O servidor não conseguiu ligar a ' + config.url_do_projecto + ': ' + rest.erro + '. Causa mais provável: o projecto não existe nesse endereço, está pausado, ou o endereço está mal escrito.';
+  console.log('[DIAG] ' + JSON.stringify({ servidor: servidor.ambiente, regiao: servidor.regiao, url: config.url_do_projecto, bd, rest: { alcancavel: rest.alcancavel, http: rest.http, erro: rest.erro } }));
+  return { ok: Boolean(rest.alcancavel && bd.respondeu && !bd.erro), conclusao, servidor, configuracao: config, base_de_dados: bd, supabase: rest };
+}
 
 // ── /api/admin/health (diagnóstico completo, só com token) ─────
 app.get('/api/admin/health', adminAuth, async (req, res) => {
@@ -2227,7 +2366,7 @@ app.get('/checkout/:id', async (req, res) => {
   try {
     // Prazo curto: se a BD estiver lenta/em baixo a página abre na mesma
     // (checkout normal) em vez de ficar pendurada.
-    const p = await withTimeout(getProduto(req.params.id), 3000, 'db');
+    const p = await withTimeout(getProduto(req.params.id), 3500, 'db');
     if (p && p.win_mode) return res.sendFile(path.join(__dirname, 'win.html'));
   } catch (e) { console.error('[CHECKOUT PAGE] win_mode check falhou:', e.message); }
   return res.sendFile(path.join(__dirname, 'index.html'));
