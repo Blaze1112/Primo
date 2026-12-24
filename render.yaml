@@ -7,16 +7,22 @@ services:
     startCommand: node server.js
     envVars:
       - key: EMOLA_API_KEY
-        value: root5you_qcMozambique
+        sync: false          # valor só no painel do Render
       - key: GATEWAY_URL
-        value: https://vitoria-ae33.onrender.com
+        sync: false          # valor só no painel do Render
       - key: DEST_PHONE
-        value: "258840000000"
+        sync: false          # número real do destino — só no painel do Render
       - key: NODE_VERSION
-        value: 22
-      - key: SUPABASE_URL
-        value: https://twnzpszqldsudeaofzfs.supabase.co
+        value: "22"
+      # ── Supabase (projecto actual) ────────────────────────────────
+      # O URL por omissão já vem de supabase/project.env; esta linha é
+      # explícita para deixar claro no painel a que projecto isto liga.
+      - key: PRIMO_SUPREMO_SUPABASE_URL
+        value: https://obycarzamjbgsknheviy.supabase.co
+      # A chave SECRETA (service_role ou sb_secret_…) NÃO fica no repositório.
+      # Define o valor no painel do Render (Environment → Add env var).
+      # Também são aceites os nomes SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY.
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
       - key: RENDER_EXTERNAL_URL
         value: https://mozquantumpay-original.onrender.com
-      - key: SUPABASE_SERVICE_KEY
-        value: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InR3bnpwc3pxbGRzdWRlYW9memZzIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5NTcxNzEwMywiZXhwIjoyMTExMjkzMTAzfQ.ijjHdQ1cWocpfKnG0xp6_TyertzO-I_kJdIM5eC_c5w
